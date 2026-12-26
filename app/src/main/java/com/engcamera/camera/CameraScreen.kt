@@ -76,6 +76,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.AvTimer
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -602,6 +603,9 @@ fun CameraScreen(
             // 全屏水印设置面板（v0.6.55，用户需求 2026-12-04）：同款返回键兜底
             var showFullScreenDialog by remember { mutableStateOf(false) }
             androidx.activity.compose.BackHandler(enabled = showFullScreenDialog) { showFullScreenDialog = false }
+            // 设置里的「关于」弹窗：展示当前版本并对接后台版本检查/下载安装
+            var showAboutDialog by remember { mutableStateOf(false) }
+            androidx.activity.compose.BackHandler(enabled = showAboutDialog) { showAboutDialog = false }
             val fullScreenWatermark by vm.fullScreenWatermark.collectAsState()
 
             // ---------- 延时拍照倒计时（v0.6.47，用户需求 2026-11-27） ----------
@@ -1855,6 +1859,11 @@ fun CameraScreen(
                     closeDrawer()
                     onOpenWorkspace()
                 },
+                // 设置 -> 关于：版本与后台更新
+                onOpenAbout = {
+                    closeDrawer()
+                    showAboutDialog = true
+                },
                 // 原项目模板管理（新建/编辑模板），未登录也可新建并保存本地缓存
                 onOpenTemplateBuilder = {
                     closeDrawer()
@@ -1876,6 +1885,23 @@ fun CameraScreen(
                     }
                 },
             )
+
+            // 设置 -> 关于：当前版本 + 后台版本更新（/api/v1/version/check）
+            if (showAboutDialog) {
+                val aboutState by vm.aboutVersion.collectAsState()
+                androidx.compose.runtime.LaunchedEffect(showAboutDialog) {
+                    if (showAboutDialog) {
+                        vm.refreshAboutVersion()
+                        vm.checkAboutVersion()
+                    }
+                }
+                AboutDialog(
+                    state = aboutState,
+                    onCheck = { vm.checkAboutVersion() },
+                    onDownload = { vm.downloadUpdate(it) },
+                    onDismiss = { showAboutDialog = false },
+                )
+            }
 
             // 全屏水印设置面板（右上角图标 / 设置卡片进入）
             if (showFullScreenDialog) {
@@ -1997,6 +2023,7 @@ internal fun SettingsDrawer(
     onOpenDelayDialog: () -> Unit = {},
     onOpenFullScreenWatermark: () -> Unit = {},
     onOpenWorkspace: () -> Unit = {},
+    onOpenAbout: () -> Unit = {},
     onOpenTemplateBuilder: () -> Unit = {},
     /**
      * 抽屉收起进度（v0.6.55）：0 = 完全展开，1 = 完全收起（滑出屏幕右侧）。
@@ -2032,6 +2059,8 @@ internal fun SettingsDrawer(
     val themeMode by vm.themeMode.collectAsState()
     val languageMode by vm.languageMode.collectAsState()
     val updateInfo by vm.updateInfo.collectAsState()
+    val aboutState by vm.aboutVersion.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(visible) { if (visible) vm.refreshAboutVersion() }
     val showLangPicker = remember { mutableStateOf(false) }
     val saveTree by vm.saveTree.collectAsState()
     val showSavePathDialog = remember { mutableStateOf(false) }
@@ -2579,6 +2608,12 @@ internal fun SettingsDrawer(
                     )
                 }
                 Spacer(Modifier.height(8.dp))
+                HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsValueRow(
+                    title = I18n.t("关于"),
+                    value = "版本 ${aboutState.versionName}（${aboutState.versionCode}）",
+                    onClick = onOpenAbout,
+                )
                 }
 
                 // 署名固定置底（不随设置内容滚动；发布日期随版本更新）；
@@ -2616,6 +2651,82 @@ internal fun SettingsDrawer(
     if (showLegacyStyleDialog) {
         com.engcamera.legacy.LegacyWatermarkStyleDialog { showLegacyStyleDialog = false }
     }
+}
+
+/** 设置 -> 关于：显示当前版本，完整对接后台 /api/v1/version/check 版本检查与下载安装 */
+@Composable
+private fun AboutDialog(
+    state: CameraViewModel.AboutVersionState,
+    onCheck: () -> Unit,
+    onDownload: (com.engcamera.update.UpdateInfo) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val u = state.update
+    val force = u?.isForce == true
+    AlertDialog(
+        onDismissRequest = { if (!force) onDismiss() },
+        title = { Text("关于") },
+        text = {
+            Column(Modifier.fillMaxWidth()) {
+                Text(
+                    "工程水印相机",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "版本 ${state.versionName}（${state.versionCode}）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                HorizontalDivider(Modifier.padding(vertical = 12.dp))
+                Text("版本更新", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                if (u != null) {
+                    Text(
+                        "发现新版本 ${u.version}${if (force) "（强制更新）" else ""}",
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    if (u.releaseNote.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(u.releaseNote, style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    Text(
+                        state.message.ifBlank { "当前已是最新版本" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = { if (u != null) onDownload(u) else onCheck() },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !state.checking,
+                ) {
+                    Text(
+                        when {
+                            state.checking -> "检查中…"
+                            u != null -> "下载并安装"
+                            else -> "检查更新"
+                        },
+                    )
+                }
+                if (u != null) {
+                    TextButton(onClick = onCheck, modifier = Modifier.fillMaxWidth()) {
+                        Text("重新检查")
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            if (!force) {
+                TextButton(onClick = onDismiss) { Text("关闭") }
+            }
+        },
+    )
 }
 
 /** 设置抽屉的可折叠分组（v0.6.18，用户需求 2026-11-09）：同级手风琴，仅一个展开。

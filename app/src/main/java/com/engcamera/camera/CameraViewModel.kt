@@ -195,6 +195,71 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     private val _updateInfo = MutableStateFlow<com.engcamera.update.UpdateInfo?>(null)
     val updateInfo: StateFlow<com.engcamera.update.UpdateInfo?> = _updateInfo.asStateFlow()
 
+    /** 「关于」页版本状态：本地版本 + 后台 /api/v1/version/check 实时结果 */
+    data class AboutVersionState(
+        val versionName: String = "",
+        val versionCode: Int = 0,
+        val checking: Boolean = false,
+        val checked: Boolean = false,
+        val update: com.engcamera.update.UpdateInfo? = null,
+        val message: String = "",
+    )
+
+    private val _aboutVersion = MutableStateFlow(AboutVersionState())
+    val aboutVersion: StateFlow<AboutVersionState> = _aboutVersion.asStateFlow()
+
+    private fun currentPackageVersion(): Pair<String, Int> = runCatching {
+        val p = context.packageManager.getPackageInfo(context.packageName, 0)
+        (p.versionName ?: "") to p.versionCode
+    }.getOrDefault("" to 0)
+
+    /** 打开「关于」时同步当前版本、线路名与已有更新缓存 */
+    fun refreshAboutVersion() {
+        val (name, code) = currentPackageVersion()
+        _aboutVersion.update {
+            it.copy(
+                versionName = name,
+                versionCode = code,
+                update = it.update ?: _updateInfo.value,
+                message = if (it.update != null || _updateInfo.value != null) "发现新版本" else "",
+            )
+        }
+    }
+
+    /** 主动联网核对后台版本（不受每日缓存限制），结果同步到设置底部提示与「关于」页 */
+    fun checkAboutVersion() {
+        if (_aboutVersion.value.checking) return
+        val (name, code) = currentPackageVersion()
+        _aboutVersion.update {
+            it.copy(
+                versionName = name,
+                versionCode = code,
+                checking = true,
+            )
+        }
+        viewModelScope.launch {
+            val res = runCatching { com.engcamera.backend.BackendRepository(context).checkVersion() }
+            val info = res.getOrNull()?.getOrNull()
+            val failed = res.isFailure || res.getOrNull()?.isFailure == true
+            val update = if (info != null && info.versionCode > code) {
+                com.engcamera.update.UpdateInfo.from(info)
+            } else null
+            _updateInfo.value = update
+            _aboutVersion.update {
+                it.copy(
+                    checking = false,
+                    checked = true,
+                    update = update,
+                    message = when {
+                        failed -> "检查失败，请检查网络连接"
+                        update != null -> "发现新版本 ${update.version}"
+                        else -> "当前已是最新版本"
+                    },
+                )
+            }
+        }
+    }
+
     /** 下载并安装后台推送的新版本 APK */
     fun downloadUpdate(update: com.engcamera.update.UpdateInfo) {
         viewModelScope.launch {
