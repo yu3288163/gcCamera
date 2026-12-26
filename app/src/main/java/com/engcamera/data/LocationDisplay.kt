@@ -128,9 +128,12 @@ private fun splitLocation(text: String): LocationSourceText {
 internal fun addressWithoutCoordinates(text: String): String = splitLocation(text).address
 
 private fun AddressParts.locationSource(order: String, hidden: String, dotSep: Boolean): LocationSourceText {
+    // 水印地点统一压缩为「县·地点」短格式（旧版水印相机规则），预览与成片一致
     val base = if (hasStructured()) {
-        LocationSourceText(addressLevels(this, order, hidden, dotSep))
-    } else splitLocation(rawLine)
+        LocationSourceText(AddressShortener.simplify(addressLevels(this, order, hidden, dotSep)))
+    } else splitLocation(rawLine).let {
+        LocationSourceText(AddressShortener.simplify(it.address), it.point)
+    }
     return if (NavigationLinks.valid(lat, lng)) base.copy(point = lat to lng) else base
 }
 
@@ -144,7 +147,7 @@ fun assembleAddress(
     parts: AddressParts,
     order: String,
     hidden: String,
-    showCoords: Boolean = false,
+    showCoords: Boolean = true,
     dotSep: Boolean = false,
 ): String = parts.locationSource(order, hidden, dotSep).display(showCoords, CoordinateStyle()).text
 

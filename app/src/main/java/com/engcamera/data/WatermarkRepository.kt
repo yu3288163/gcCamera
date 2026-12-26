@@ -96,7 +96,8 @@ class WatermarkRepository(private val context: Context) {
     val fieldHistory: StateFlow<Map<String, List<String>>> = _fieldHistory.asStateFlow()
 
     /** 保存原图原视频：开启后拍照/录像同时保存无水印原片与水印成片（默认关） */
-    private val _saveOriginal = MutableStateFlow(false)
+    // 默认同时保存水印图与原图（用户需求 2026-12-24）
+    private val _saveOriginal = MutableStateFlow(true)
     val saveOriginal: StateFlow<Boolean> = _saveOriginal.asStateFlow()
 
     /** 新建工程标题联动：新建工程组输入的工程名自动写入该工程水印标题（默认开） */
@@ -329,7 +330,7 @@ class WatermarkRepository(private val context: Context) {
             }
             val cols = context.appDataStore.data.first()[columnsKey] ?: 4
             _galleryColumns.value = cols.coerceIn(3, 6)
-            _saveOriginal.value = context.appDataStore.data.first()[saveOriginalKey] ?: false
+            _saveOriginal.value = context.appDataStore.data.first()[saveOriginalKey] ?: true
             _createTitleFromName.value = context.appDataStore.data.first()[createTitleFromNameKey] ?: true
             _editorBackdrop.value = context.appDataStore.data.first()[editorBackdropKey] ?: true
             _photoConfirm.value = context.appDataStore.data.first()[photoConfirmKey] ?: true
@@ -1456,7 +1457,19 @@ class WatermarkRepository(private val context: Context) {
 class AppContainer(context: Context) {
     internal val galleryIndex by lazy { com.engcamera.gallery.GalleryIndex(context.applicationContext) }
     val repository = WatermarkRepository(context)
+    val backend = com.engcamera.backend.BackendRepository(context)
+    val uploadQueue = com.engcamera.backend.UploadQueue(context)
+    val antiFakeQueue = com.engcamera.backend.AntiFakeQueue(context)
     val locationSource = com.engcamera.location.LocationSource(context, repository.projects)
+
+    init {
+        // 照片 EXIF GPS 始终取当前定位（与水印「显示经纬度」开关完全解耦）
+        com.engcamera.util.GpsExif.setProvider {
+            locationSource.coordinates.value.takeIf { it.first != 0.0 || it.second != 0.0 }
+        }
+        // 登录且有网时，随上传队列自动续传离线拍照保存的防伪票据
+        uploadQueue.onBeforeProcess = { antiFakeQueue.process(backend) }
+    }
 
     /** 音量键→快门：由相机页组合期间注册、离开时清空（编辑器/相册页不触发） */
     var volumeKeyHandler: (() -> Boolean)? = null

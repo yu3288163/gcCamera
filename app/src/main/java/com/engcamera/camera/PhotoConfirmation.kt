@@ -12,6 +12,8 @@ data class PhotoConfirmation(
     val dynamic: DynamicValues,
     val roll: Int,
     val frameRotation: Int,
+    /** 拍照瞬间的镜像标记，保存时用于还原无水印原图（与成片方向一致） */
+    val mirror: Boolean = false,
     private val draggedAnchor: Pair<Float, Float>? = null,
 ) {
     /** 预览、拖动与保存共用同一份工程快照，避免切换时混用不同工程的字段、角标和名称。 */

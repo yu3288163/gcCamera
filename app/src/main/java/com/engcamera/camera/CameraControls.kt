@@ -32,12 +32,16 @@ internal fun Modifier.modeMarker(selected: Boolean, tint: Color): Modifier =
 internal fun Modifier.shutterRing(hollow: Boolean, tint: Color): Modifier =
     border(if (hollow) 3.5.dp else 5.dp, tint, CircleShape)
 
-/** 58dp 内圈给倒计时进度环留出间隔。长画幅中心透出下方的实时预览。 */
+/** 58dp 内圈给倒计时进度环留出间隔。长画幅中心透出下方的实时预览。
+ *  accent：二开工程蓝点缀，只在实心拍照态给白色快门芯加一圈细蓝边。 */
 @Composable
-internal fun ShutterDisc(hollow: Boolean, tint: Color) {
+internal fun ShutterDisc(hollow: Boolean, tint: Color, accent: Color? = null) {
     val disc = Modifier.size(58.dp)
     Box(
-        if (hollow) disc.border(1.5.dp, tint, CircleShape)
-        else disc.background(tint, CircleShape),
+        when {
+            hollow -> disc.border(1.5.dp, tint, CircleShape)
+            accent != null -> disc.background(tint, CircleShape).border(2.dp, accent, CircleShape)
+            else -> disc.background(tint, CircleShape)
+        },
     )
 }

@@ -37,6 +37,31 @@ class EditorViewModel(app: Application) : AndroidViewModel(app),
 
     val state: StateFlow<WatermarkState> = repo.state
 
+    init {
+        // 编辑器「位置 / 经纬度 / 导航二维码」开关初值与老水印卡保持一致
+        val showCoords = com.sy.camera.utils.PrefsUtil.getBoolean("tmpl_show_coords", true)
+        val showLocation = com.sy.camera.utils.PrefsUtil.getBoolean("tmpl_show_location", true)
+        val navQrOn = com.sy.camera.utils.PrefsUtil.getBoolean("legacy_nav_qr_enabled", false)
+        val cur = state.value
+        if (cur.style.showLatLng != showCoords ||
+            cur.fields.firstOrNull { it.type == FieldType.LOCATION }?.enabled != showLocation ||
+            cur.fields.firstOrNull { it.type == FieldType.NAV_QR }?.enabled != navQrOn
+        ) {
+            repo.update { s ->
+                s.copy(
+                    style = s.style.copy(showLatLng = showCoords),
+                    fields = s.fields.map { f ->
+                        when (f.type) {
+                            FieldType.LOCATION -> f.copy(enabled = showLocation)
+                            FieldType.NAV_QR -> f.copy(enabled = navQrOn)
+                            else -> f
+                        }
+                    },
+                )
+            }
+        }
+    }
+
     /** 取景器截帧背景开关（默认开）：关=编辑器预览用几何图案背景 */
     val editorBackdrop: StateFlow<Boolean> = repo.editorBackdrop
 
@@ -144,7 +169,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app),
         val st = when (key) {
             "recDot" -> s.style.copy(recDot = on)
             "weatherEmoji" -> s.style.copy(weatherEmoji = on)
-            "showLatLng" -> s.style.copy(showLatLng = on)
+            "showLatLng" -> {
+                com.engcamera.legacy.LegacyWatermarkBridge.setShowLatLng(on)
+                s.style.copy(showLatLng = on)
+            }
             else -> s.style
         }
         s.copy(style = st)
@@ -564,6 +592,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app),
             s.copy(
                 // 位置和显示设置一次提交。取消对话框时不改工程，确定时不覆盖其他样式。
                 style = locationStyle?.let {
+                    com.engcamera.legacy.LegacyWatermarkBridge.setShowLatLng(it.showLatLng)
                     s.style.copy(addressHidden = it.addressHidden, addressOrder = it.addressOrder,
                         showLatLng = it.showLatLng, coordinateStyle = it.coordinateStyle)
                 } ?: s.style,

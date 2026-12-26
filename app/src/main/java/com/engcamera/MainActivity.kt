@@ -25,6 +25,7 @@ import com.engcamera.camera.CameraScreen
 import com.engcamera.editor.EditorScreen
 import com.engcamera.gallery.GalleryScreen
 import com.engcamera.ui.theme.EngCameraTheme
+import com.engcamera.workspace.WorkspaceScreen
 import com.engcamera.ui.theme.LocalAppDarkTheme
 import com.engcamera.ui.theme.resolveDarkTheme
 
@@ -32,6 +33,7 @@ object Routes {
     const val CAMERA = "camera"
     const val GALLERY = "gallery"
     const val EDITOR = "editor"
+    const val WORKSPACE = "workspace"
 }
 
 class MainActivity : ComponentActivity() {
@@ -97,6 +99,13 @@ class MainActivity : ComponentActivity() {
         }
         window.decorView.viewTreeObserver.addOnDrawListener {
             lastDrawUptime = android.os.SystemClock.uptimeMillis()
+        }
+        // 诊断：am start -n com.sy.camera/com.engcamera.MainActivity --ez dump_prefs true
+        if (intent.getBooleanExtra("dump_prefs", false)) {
+            val p = getSharedPreferences("camera_prefs", android.content.Context.MODE_PRIVATE)
+            p.all.toSortedMap().forEach { (k, v) ->
+                android.util.Log.i("PrefDump", "$k = ${v?.javaClass?.simpleName}: $v")
+            }
         }
         val container = (application as EngCameraApp).container
         setContent {
@@ -196,6 +205,7 @@ class MainActivity : ComponentActivity() {
                         CameraScreen(
                             onOpenGallery = { open(Routes.GALLERY) },
                             onOpenEditor = { open(Routes.EDITOR) },
+                            onOpenWorkspace = { open(Routes.WORKSPACE) },
                         )
                     }
                     composable(Routes.GALLERY) { galleryEntry ->
@@ -211,6 +221,9 @@ class MainActivity : ComponentActivity() {
                     }
                     composable(Routes.EDITOR) {
                         EditorScreen(onBack = { debouncedPop() })
+                    }
+                    composable(Routes.WORKSPACE) {
+                        WorkspaceScreen(onBack = { debouncedPop() })
                     }
                 }
                 }

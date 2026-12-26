@@ -35,8 +35,11 @@ object AntiCounterfeit {
     /** 盐（用户指定）：14 位，同时用作预览占位符 */
     const val SALT = "EngCameraRnzhy"
 
-    /** 预览占位码（真实成片用画面内容算出来的码；正好 14 位） */
-    const val PLACEHOLDER = SALT
+    /**
+     * 预览占位码：改为老项目原版防伪算法（HMAC-SHA256 前 16 位，与后台 AntiFakeService 一致）。
+     * 从 WatermarkView 读取当前预览/拍照票据的码，保证右下角角标与老水印卡、后台验真完全同源。
+     */
+    val PLACEHOLDER: String get() = com.engcamera.legacy.LegacyWatermarkBridge.currentAntiFakeCode()
 
     /** 码长 */
     const val LENGTH = 14

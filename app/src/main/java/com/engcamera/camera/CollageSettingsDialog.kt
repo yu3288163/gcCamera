@@ -12,8 +12,10 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.OpenInFull
@@ -269,7 +271,8 @@ private fun OriginalSwitch(
 @Composable
 private fun CollageFields(settings: CollageSettings, onChange: (CollageSettings) -> Unit) {
     val template = settings.template
-    val fields = remember(template) { CollageSettings.fieldsOf(template) }
+    val builtIn = CollageSettings.fieldsOf(template)
+    val fields = settings.allFieldsOf(template)
     val colors = MaterialTheme.colorScheme
     if (template.hasHeader) {
         key(template) {
@@ -307,7 +310,7 @@ private fun CollageFields(settings: CollageSettings, onChange: (CollageSettings)
             }
         }
     }
-    fields.filter { !it.auto && settings.enabledOf(it) }.forEach { def ->
+    builtIn.filter { !it.auto && settings.enabledOf(it) }.forEach { def ->
         key(def.key) {
             OutlinedTextField(
                 value = settings.valueOf(def),
@@ -318,6 +321,86 @@ private fun CollageFields(settings: CollageSettings, onChange: (CollageSettings)
                 modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                 shape = RoundedCornerShape(10.dp),
             )
+        }
+    }
+    // 自定义字段：可新增多个（如「值班是否正常」），字段名与内容均可编辑，随模板实时预览并持久化
+    Row(
+        Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("自定义字段", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.weight(1f))
+        TextButton(
+            onClick = {
+                val key = "custom_${System.currentTimeMillis()}"
+                onChange(
+                    settings.copy(
+                        customFields = settings.customFields + CollageFieldDef(
+                            key = key, label = "自定义字段", defaultEnabled = true,
+                        ),
+                        fieldEnabled = settings.fieldEnabled + (key to true),
+                    ),
+                )
+            },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+        ) {
+            Icon(Icons.Default.Add, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(3.dp))
+            Text("新增字段", fontSize = 13.sp)
+        }
+    }
+    settings.customFields.forEach { def ->
+        key(def.key) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedTextField(
+                    value = def.label,
+                    onValueChange = { v ->
+                        onChange(
+                            settings.copy(
+                                customFields = settings.customFields.map {
+                                    if (it.key == def.key) it.copy(label = v) else it
+                                },
+                            ),
+                        )
+                    },
+                    label = { Text("字段名", fontSize = 11.sp) },
+                    placeholder = { Text("如：值班是否正常") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                OutlinedTextField(
+                    value = settings.valueOf(def),
+                    onValueChange = { v ->
+                        onChange(settings.copy(fieldValues = settings.fieldValues + (def.key to v)))
+                    },
+                    label = { Text("内容", fontSize = 11.sp) },
+                    placeholder = { Text(I18n.t("选填")) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1.35f),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                IconButton(
+                    onClick = {
+                        onChange(
+                            settings.copy(
+                                customFields = settings.customFields.filterNot { it.key == def.key },
+                                fieldValues = settings.fieldValues - def.key,
+                                fieldEnabled = settings.fieldEnabled - def.key,
+                            ),
+                        )
+                    },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(Icons.Default.Delete, "删除字段", Modifier.size(17.dp), tint = colors.error)
+                }
+            }
         }
     }
 }

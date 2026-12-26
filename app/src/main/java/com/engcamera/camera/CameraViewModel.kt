@@ -1,8 +1,6 @@
 package com.engcamera.camera
 
 import android.app.Application
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -26,10 +24,6 @@ import com.engcamera.data.FrameRatio
 import com.engcamera.data.ThemeMode
 import com.engcamera.data.WatermarkState
 import com.engcamera.location.LocationSource
-import com.engcamera.scan.BarcodeAnalyzer
-import com.engcamera.plugin.QrPluginManager
-import com.engcamera.plugin.QrStatus
-import kotlinx.coroutines.flow.distinctUntilChanged
 import com.engcamera.sensor.GravitySensor
 import com.engcamera.util.MediaSaver
 import com.engcamera.util.AntiCounterfeit
@@ -60,6 +54,16 @@ import java.util.Date
 import java.util.Locale
 import com.engcamera.i18n.I18n
 
+/** 安全交底在线拍照模式状态（对齐老项目 CameraActivity.safetyMode + safetyBatch） */
+data class SafetyCaptureState(
+    val active: Boolean = false,
+    val header: com.engcamera.workspace.SafetyHeader? = null,
+    val batch: List<com.engcamera.workspace.SafetyPhotoItem> = emptyList(),
+    val subType: String = "施工现场",
+    val submitting: Boolean = false,
+    val message: String? = null,
+)
+
 data class CameraUiState(
     /** 0 关 / 1 开 / 2 自动 */
     val flashIndex: Int = 0,
@@ -73,9 +77,10 @@ data class CameraUiState(
      * 只留一行「红录像机 录像中：hh:mm:ss」，任意触摸退出。
      */
     val screenSaver: Boolean = false,
-    val bubble: String? = null,
     val capturing: Boolean = false,
     val toast: String? = null,
+    /** 后台必填项未完成时阻止拍照，并由相机页弹「去填写」引导 */
+    val missingRequiredField: String? = null,
     /** 拍照成功计数：预览层据此触发一次快门闪黑反馈（文件已写入临时文件时递增） */
     val shutterTick: Int = 0,
     val lensLabels: List<String> = emptyList(),
@@ -186,9 +191,27 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     private var collageFilesJob: kotlinx.coroutines.Job? = null
     @Volatile private var collageSession = 0L
 
-    /** 每日检查 GitHub Release 的结果（非空 = 有新版本，设置页展示更新提示 + 红点） */
+    /** 每日检查后台版本的结果（非空 = 有新版本，设置页展示更新提示 + 红点） */
     private val _updateInfo = MutableStateFlow<com.engcamera.update.UpdateInfo?>(null)
     val updateInfo: StateFlow<com.engcamera.update.UpdateInfo?> = _updateInfo.asStateFlow()
+
+    /** 下载并安装后台推送的新版本 APK */
+    fun downloadUpdate(update: com.engcamera.update.UpdateInfo) {
+        viewModelScope.launch {
+            val info = com.engcamera.backend.AppVersionInfo(
+                versionCode = update.versionCode,
+                versionName = update.version,
+                apkUrl = update.url,
+                apkUrls = update.apkUrls,
+                releaseNote = update.releaseNote,
+                isForce = update.isForce,
+            )
+            val result = com.engcamera.backend.Updater.downloadAndInstall(context, info)
+            if (result.isFailure) {
+                showToast(I18n.t("下载更新失败：{msg}").replace("{msg}", result.exceptionOrNull()?.message ?: ""))
+            }
+        }
+    }
 
     val watermark: StateFlow<WatermarkState> = container.repository.state
 
@@ -243,6 +266,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
 
     private val _ui = MutableStateFlow(CameraUiState())
     val ui: StateFlow<CameraUiState> = _ui.asStateFlow()
+
+    /** 安全交底在线拍照模式状态（对齐老项目 CameraActivity.safetyMode + safetyBatch） */
+    private val _safetyState = MutableStateFlow(SafetyCaptureState())
+    val safetyState: StateFlow<SafetyCaptureState> = _safetyState.asStateFlow()
 
     /** 设置页「画质设置」用：只暴露画质列表与选中项。整份 ui 每秒随录像计时变化，
      *  直接收集会让设置抽屉整页重组（v0.6.18）。 */
@@ -303,31 +330,15 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     /** 临时挂起相机前的倍率（确认标注/添加水印/拼图预览进出用） */
     private var zoomBeforePause: Float? = null
 
-    internal val qrPlugin = QrPluginManager(context, viewModelScope, ::onBarcode)
-    private var analysisBound = false
-    fun barcodeAnalyzer(): BarcodeAnalyzer? = qrPlugin.analyzer.takeIf { analysisBound && !ui.value.videoMode }
-
-    init {
-        // 下载每次刷新都不应重绑相机。录像、拍照和标注期间暂缓调整 CameraX 用例。
-        viewModelScope.launch {
-            combine(qrPlugin.state, ui) { plugin, camera ->
-                val wanted = plugin.status == QrStatus.INSTALLED && plugin.enabled &&
-                    !plugin.connectionFailed && !camera.videoMode
-                wanted to camera.canChangeFrameRatio
-            }.distinctUntilChanged().collect { (wanted, safe) ->
-                if (!wanted) clearBarcode()
-                if (safe && analysisBound != wanted) {
-                    analysisBound = wanted
-                    rebind?.invoke()
-                }
-            }
-        }
-    }
-
     private var activeRecording: Recording? = null
 
     /** 确认态持有的临时照片文件（保存/丢弃时消费） */
     private var confirmTempFile: File? = null
+    /** 确认页拍照时生成的老项目防伪票据，保存确认时用于上报后台 */
+    private var pendingLegacyTicket: com.sy.camera.utils.AntiFakeCode.Ticket? = null
+    /** 后台团队列表：在「工程组」面板中直接选择，登录后自动拉取并缓存 */
+    private val _backendTeams = MutableStateFlow<List<com.engcamera.backend.TeamInfo>>(emptyList())
+    val backendTeams: StateFlow<List<com.engcamera.backend.TeamInfo>> = _backendTeams.asStateFlow()
     private var textIdGen = 0L
     private var pendingVideoFile: File? = null
     private var timerJob: Job? = null
@@ -401,13 +412,34 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
             engine?.frameRatio = ratio
             rebind?.invoke()
         }
-        // 启动时每天核对一次 GitHub Release 最新版本（用户需求 2026-10-22）：
-        // 当天已查过直接用 DataStore 缓存，联网失败下次启动重试
+        // 启动时每天核对一次后台最新版本：
+        // 当天已查过直接用缓存，联网失败下次启动重试
         viewModelScope.launch {
             val current = runCatching {
                 context.packageManager.getPackageInfo(context.packageName, 0).versionName
             }.getOrNull() ?: ""
             _updateInfo.value = com.engcamera.update.UpdateChecker.checkIfNeeded(context, current)
+        }
+        // 原项目后台同步：水印外观、团队模板、离线上传队列续传（团队拍照默认直传）
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { com.engcamera.legacy.LegacyWatermarkBridge.fetchWmStyle() }
+            refreshBackendTeams()
+            val teamId = com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId()
+            if (teamId > 0) {
+                val first = runCatching {
+                    com.engcamera.legacy.LegacyWatermarkBridge.applyTeamTemplate(teamId)
+                }
+                // 冷启动弱网时 team/detail 偶发失败会退化成个人水印，1.5s 后补拉一次
+                if (first.getOrNull()?.isFailure != false) {
+                    kotlinx.coroutines.delay(1500)
+                    if (com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId() == teamId) {
+                        runCatching {
+                            com.engcamera.legacy.LegacyWatermarkBridge.applyTeamTemplate(teamId)
+                        }
+                    }
+                }
+            }
+            runCatching { container.uploadQueue.process(container.backend) }
         }
         // 动态时间/位置每秒刷新（位置用于【位置】标签值为空时的拍照瞬间自动填充）
         viewModelScope.launch {
@@ -419,6 +451,20 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
                     weather = locationSource.weather.value,
                     addressParts = locationSource.addressParts.value,
                     navigationFix = locationSource.currentNavigationFix(),
+                )
+                val coords = locationSource.coordinates.value
+                // 老 WatermarkView 自带 simplifyAddress()：传原始连续地址（无「·」），
+                // 由它一次性压成「县·地点」，避免把 engCamera 已短化的地址二次简化。
+                val parts = locationSource.addressParts.value
+                val rawAddress = if (parts.hasStructured()) {
+                    listOf(parts.province, parts.city, parts.district, parts.street, parts.place)
+                        .filter { it.isNotBlank() }.joinToString("")
+                } else locationSource.text.value
+                com.engcamera.legacy.LegacyWatermarkBridge.syncLocation(
+                    address = rawAddress,
+                    lat = coords.first,
+                    lng = coords.second,
+                    weather = locationSource.weather.value,
                 )
                 delay(1000)
             }
@@ -806,6 +852,84 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     override fun renameProject(id: String, name: String) = container.repository.renameProject(id, name)
 
     override fun resetProjects(ids: Set<String>) = container.repository.resetProjects(ids)
+
+    /** 拉取后台我的团队并缓存；未登录时绝不展示/保留缓存团队，避免「未登录却显示团队」 */
+    fun refreshBackendTeams() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cacheKey = "backend_teams_cache"
+            if (!com.engcamera.backend.ApiClient.isLoggedIn()) {
+                com.engcamera.backend.LegacyPrefs.remove(context, cacheKey)
+                _backendTeams.value = emptyList()
+                return@launch
+            }
+            container.backend.myTeams().onSuccess { list ->
+                _backendTeams.value = list
+                runCatching {
+                    val arr = org.json.JSONArray()
+                    list.forEach { t ->
+                        arr.put(
+                            org.json.JSONObject()
+                                .put("id", t.teamId)
+                                .put("team_name", t.teamName)
+                                .put("team_desc", t.teamDesc)
+                                .put("my_role", t.role)
+                                .put("role_name", t.roleName)
+                                .put("member_count", t.memberCount)
+                        )
+                    }
+                    com.engcamera.backend.LegacyPrefs.putString(context, cacheKey, arr.toString())
+                }
+            }
+        }
+    }
+
+    /** 在工程组面板选择后台团队：写 cur_team_id，应用团队模板，拍照默认直传该团队 */
+    fun selectBackendTeam(teamId: Int) {
+        com.engcamera.legacy.LegacyWatermarkBridge.setCurrentTeamId(teamId)
+        viewModelScope.launch(Dispatchers.IO) {
+            if (teamId > 0) {
+                runCatching { com.engcamera.legacy.LegacyWatermarkBridge.applyTeamTemplate(teamId) }
+            }
+        }
+        _ui.update {
+            it.copy(
+                toast = if (teamId > 0) {
+                    "已切换团队：拍照将自动使用该团队水印并直接上传，无法切换模板库模板"
+                } else {
+                    "已切换为个人拍照模式，可自由切换模板库模板"
+                },
+            )
+        }
+    }
+
+    /**
+     * 团队拍摄类型切换：施工拍照 / 验收拍照（对齐老项目 toggleAcceptanceMode）。
+     * 只切换水印标题与上传 source，团队模板其余配置完全不变；状态按团队持久化。
+     */
+    fun toggleAcceptanceMode() {
+        val bridge = com.engcamera.legacy.LegacyWatermarkBridge
+        if (!bridge.toggleAcceptanceMode()) return
+        val acceptance = bridge.acceptanceMode.value
+        val title = bridge.currentSceneTitle()
+        val showTitle = com.sy.camera.utils.PrefsUtil.getBoolean("tmpl_show_title", false)
+        _ui.update {
+            it.copy(
+                toast = "已切换：" + (if (acceptance) "验收拍照" else "施工拍照") +
+                    (if (showTitle) "（标题：$title）" else ""),
+            )
+        }
+    }
+
+    /** 在工程组面板切换当前团队项目：重新绑定项目档案与必填项 */
+    fun selectBackendProject(projectId: Int) {
+        val teamId = com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId()
+        if (teamId <= 0) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { com.engcamera.legacy.LegacyWatermarkBridge.selectProject(teamId, projectId) }
+            val name = com.engcamera.legacy.LegacyWatermarkBridge.projectContext.value.projectName
+            _ui.update { it.copy(toast = "已切换项目：${name.takeIf { n -> n.isNotBlank() } ?: "项目 #$projectId"}") }
+        }
+    }
 
     // ---------- 设置抽屉 ----------
     val saveOriginal: StateFlow<Boolean> = container.repository.saveOriginal
@@ -1271,8 +1395,6 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     }
 
     fun stopEverything() {
-        qrPlugin.pause()
-        clearBarcode()
         // 记住当前倍率（「恢复上次倍率」用）：ON_PAUSE（按 Home/切后台）也会走到这里，
         // 比 detachEngine 更可靠——退出页面走 detachEngine 时同样会记一次
         container.repository.rememberLastZoom(_ui.value.zoomRatio)
@@ -1462,39 +1584,6 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
         rebind?.invoke()
     }
 
-    // ---------- 扫码气泡（仅拍照模式） ----------
-    private var lastBubbleContent: String? = null
-    private var lastBubbleAt = 0L
-    private var bubbleHideJob: Job? = null
-
-    private fun clearBarcode() {
-        bubbleHideJob?.cancel()
-        lastBubbleContent = null
-        if (_ui.value.bubble != null) _ui.update { it.copy(bubble = null) }
-    }
-
-    private fun onBarcode(content: String) {
-        if (!analysisBound || cameraPaused || ui.value.videoMode || !ui.value.canChangeFrameRatio) return
-        val now = SystemClock.elapsedRealtime()
-        if (content == lastBubbleContent && now - lastBubbleAt < COOLDOWN_MS) return
-        lastBubbleContent = content
-        lastBubbleAt = now
-        _ui.update { it.copy(bubble = content) }
-        bubbleHideJob?.cancel()
-        bubbleHideJob = viewModelScope.launch {
-            delay(BUBBLE_AUTO_HIDE_MS)
-            if (_ui.value.bubble == content) _ui.update { it.copy(bubble = null) }
-        }
-    }
-
-    fun copyBubble(text: String) {
-        // 前一条结果淡出期间不能把后一条结果写入剪贴板。
-        if (_ui.value.bubble != text) return
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("qrcode", text))
-        _ui.update { it.copy(bubble = null, toast = I18n.t("已复制")) }
-    }
-
     /**
      * 持机方向 → 烧录坐标系换算角（屏幕系→成片系；与 targetRotation 互补，由四方向实测推导）。
      * 锚点改重力参照系后不再用于旋转锚点，只用于水印块旋转补偿（rotationDeg + 角 ≡ 摆正）。
@@ -1507,7 +1596,27 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     }
 
     // ---------- 拍照 ----------
+    /** 后台必填项校验：缺失则发出拦截事件，返回 false（对齐老项目 startCaptureFlow） */
+    fun checkRequiredFields(): Boolean {
+        // 未登录或非团队模式不触发团队项目必填校验
+        if (!com.engcamera.backend.ApiClient.isLoggedIn() ||
+            com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId() <= 0
+        ) return true
+        val miss = com.engcamera.legacy.LegacyWatermarkBridge.missingRequiredField()
+        if (miss != null) {
+            _ui.update { it.copy(missingRequiredField = miss) }
+            return false
+        }
+        return true
+    }
+
+    fun clearMissingRequiredField() {
+        _ui.update { it.copy(missingRequiredField = null) }
+    }
+
     fun takePhoto() {
+        // 安全交底拍照表头由交底表单自带，不受团队必填项拦截（对齐老项目 safetyMode）
+        if (!_safetyState.value.active && !checkRequiredFields()) return
         val st = _ui.value
         // 拼图模式（v0.6.19）：走连拍链路，跳过确认页与标注（用户拍板）
         if (st.collageMode) {
@@ -1544,12 +1653,32 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
             ) {
                 _ui.update { it.copy(toast = I18n.t("无有效坐标，本张照片未生成导航二维码")) }
             }
+            // 安全交底在线拍照：本张烧录交底水印后加入批次，不走普通保存/上传队列
+            if (_safetyState.value.active) {
+                _ui.update { it.copy(shutterTick = it.shutterTick + 1) }
+                viewModelScope.launch(Dispatchers.IO) {
+                    try {
+                        burnSafetyPhoto(file, mirror, capturedState, capturedValues)
+                    } catch (t: Throwable) {
+                        t.printStackTrace()
+                        file.delete()
+                        _ui.update { it.copy(toast = "交底照片保存失败：${t.message ?: ""}") }
+                    } finally {
+                        _ui.update { it.copy(capturing = false) }
+                    }
+                }
+                return@takePhoto
+            }
             if (container.repository.photoConfirm.value) {
                 // 拍照后确认（用户拍板 2026-10-16）：不闪黑、不落盘——解码转正进预览框，
                 // 手动点保存（快门变下载图标）才写相册；X 丢弃
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching {
                         val upright = decodeUpright(file, mirror = mirror)
+                        // 确认页预览直接烧录老项目水印 + 右下角角标防伪码（与取景/成片一致）
+                        val (legacy, ticket) = com.engcamera.legacy.LegacyWatermarkBridge.capture(upright, capturedState)
+                        if (legacy !== upright) upright.recycle()
+                        pendingLegacyTicket = ticket
                         confirmTempFile = file
                         // 按下快门定格：水印状态/时间/位置冻结（用户拍板 2026-10-16），
                         // 工具跨照片记忆不重置
@@ -1557,8 +1686,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
                             it.copy(
                                 confirmation = PhotoConfirmation(
                                     captureProject, capturedState, capturedValues, captureRoll, frameRotation,
+                                    mirror = mirror,
                                 ),
-                                confirmBitmap = upright,
+                                confirmBitmap = legacy,
                                 annotations = emptyList(),
                                 textItems = emptyList(),
                                 annotationColor = 0xFFFF5252L,
@@ -1749,7 +1879,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 saveConfirmed(
-                    file, photo, confirmation.frameRotation,
+                    file, photo, confirmation.frameRotation, confirmation.mirror,
                     target.state, confirmation.dynamic, target.name,
                     st.annotations, st.textItems,
                 )
@@ -1873,53 +2003,37 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
         tempFile: File,
         photo: Bitmap,
         frameRotation: Int,
+        mirror: Boolean,
         wmState: WatermarkState,
         dyn: DynamicValues,
         pName: String,
         anns: List<CameraUiState.PhotoAnnotation>,
         texts: List<CameraUiState.TextItem>,
     ) {
-        // v0.6.63：图片水印也算水印（只剩图片字段时必须烧录）
-        val noWatermark = !wmState.hasVisibleFields(wmState.navigationStamp(dyn))
+        // 确认页预览图（photo）在 takePhoto 时已烧录老项目水印，这里直接保存，避免二次烧录。
         val takenAt = System.currentTimeMillis()
-        val fs = container.repository.fullScreenWatermark.value
-        val saveOriginal = container.repository.saveOriginal.value
-        if (saveOriginal) {
-            runCatching { MediaSaver.saveBitmap(context, photo, takenAt, treeUri = saveTreeUri(), projectName = pName) }
-        }
         val hasAnnotations = anns.isNotEmpty() || texts.isNotEmpty()
-        val needsMark = !noWatermark || (wmState.marksEnabled && (wmState.antiFake || wmState.brandBadge)) || fs.enabled
-        if (!needsMark) {
-            // 确认页已退出，原图副本如需保存也已写完。不可变原图不能直接写入。
-            val only = if (hasAnnotations) photo.copy(Bitmap.Config.ARGB_8888, true) else photo
-            try {
-                annotateOutput(only, photo.height, anns, texts)
-                MediaSaver.saveBitmap(context, only, takenAt + 1000, treeUri = saveTreeUri(), projectName = pName)
-            } finally {
-                if (only !== photo) only.recycle()
+        val out = if (hasAnnotations && !photo.isMutable) {
+            photo.copy(Bitmap.Config.ARGB_8888, true)
+        } else photo
+        try {
+            MediaSaver.saveBitmap(context, out, takenAt + 1000, treeUri = saveTreeUri(), projectName = pName)
+            // 编码完成后才在同一成片上画标注，不重复分配和渲染另一张大图。
+            if (hasAnnotations) {
+                annotateOutput(out, photo.height, anns, texts)
+                MediaSaver.saveBitmap(context, out, takenAt + 2000, treeUri = saveTreeUri(), projectName = pName)
             }
-        } else {
-            val out = renderPhoto(photo, wmState, dyn, frameRotation, fs)
-            try {
-                MediaSaver.saveBitmap(context, out, takenAt + 1000, treeUri = saveTreeUri(), projectName = pName)
-                // 编码完成后才在同一成片上画标注，不重复分配和渲染另一张大图。
-                if (hasAnnotations) {
-                    annotateOutput(out, photo.height, anns, texts)
-                    MediaSaver.saveBitmap(context, out, takenAt + 2000, treeUri = saveTreeUri(), projectName = pName)
-                }
-            } finally {
-                out.recycle()
+            runCatching {
+                submitAntiFake(
+                    pendingLegacyTicket, com.engcamera.legacy.LegacyWatermarkBridge.currentAddress(),
+                )
+                container.backend.photoBeat()
             }
-            if (fs.enabled && fs.keepCleanCopy) {
-                val clean = renderPhoto(photo, wmState, dyn, frameRotation, fs.copy(enabled = false))
-                try {
-                    annotateOutput(clean, photo.height, anns, texts)
-                    MediaSaver.saveBitmap(context, clean, takenAt + 500, treeUri = saveTreeUri(), projectName = pName)
-                } finally {
-                    clean.recycle()
-                }
-            }
+            enqueueLegacyUpload(out, tempFile, mirror)
+        } finally {
+            if (out !== photo) out.recycle()
         }
+        pendingLegacyTicket = null
         tempFile.delete()
     }
 
@@ -1936,43 +2050,26 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
         capturedValues: DynamicValues,
     ) {
         val upright = decodeUpright(tempFile, mirror = mirror)
-        // 水印全关时成片=原图：只保存一张（即使"保存原图"开着也不重复存两张）；
-        // 但防伪码或品牌角标开着时仍须走烧录路径（右下角要印东西）。
-        // v0.6.63：图片水印也是水印——只剩图片字段时同样必须烧录
-        val noWatermark = !effective.hasVisibleFields(effective.navigationStamp(capturedValues))
-        // 右下角总开关（v0.6.57，用户需求 2026-12-05）：关掉后防伪码/角标都不画，守卫里也不能算它们
-        val marksOn = effective.marksEnabled
-        val antiFakeOn = marksOn && effective.antiFake
-        // 品牌角标（v0.6.31）：默认开，必须算进守卫，否则全字段关闭时角标被跳过
-        val badgeOn = marksOn && effective.brandBadge
-        // 全屏水印（v0.6.55）：开着也要走烧录路径，否则全字段关闭时它会被跳过
-        val fs = container.repository.fullScreenWatermark.value
-        val fullScreenOn = fs.enabled
-        if (noWatermark && !antiFakeOn && !badgeOn && !fullScreenOn) {
-            MediaSaver.saveBitmap(context, upright, System.currentTimeMillis(), treeUri = saveTreeUri(), projectName = currentProjectName())
-            upright.recycle()
-            tempFile.delete()
-            return
-        }
         val takenAt = System.currentTimeMillis()
         val pName = currentProjectName()
         try {
-            val out = renderPhoto(upright, effective, capturedValues, frameRotation, fs)
+            // 老项目水印：预览与成片同源，prepareCapture 生成防伪码 + 验真票据
+            val (out, ticket) = com.engcamera.legacy.LegacyWatermarkBridge.capture(upright, effective)
             try {
                 if (container.repository.saveOriginal.value) {
                     runCatching { MediaSaver.saveBitmap(context, upright, takenAt, treeUri = saveTreeUri(), projectName = pName) }
                 }
                 MediaSaver.saveBitmap(context, out, takenAt + 1000, treeUri = saveTreeUri(), projectName = pName)
-            } finally {
-                out.recycle()
-            }
-            if (fs.enabled && fs.keepCleanCopy) {
-                val clean = renderPhoto(upright, effective, capturedValues, frameRotation, fs.copy(enabled = false))
-                try {
-                    MediaSaver.saveBitmap(context, clean, takenAt + 500, treeUri = saveTreeUri(), projectName = pName)
-                } finally {
-                    clean.recycle()
+                // 防伪票据上报后台 + 使用心跳 + 团队/个人同步队列
+                runCatching {
+                    submitAntiFake(
+                        ticket, com.engcamera.legacy.LegacyWatermarkBridge.currentAddress(),
+                    )
+                    container.backend.photoBeat()
                 }
+                enqueueLegacyUpload(out, tempFile, mirror)
+            } finally {
+                if (out !== upright) out.recycle()
             }
         } finally {
             upright.recycle()
@@ -1980,29 +2077,207 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
         tempFile.delete()
     }
 
-    /** 原图算指纹；导航码可能覆盖上部采样区，仅把码块合入取样，不修改原图和手动码。 */
+    // ==================== 安全交底在线拍照（对齐老项目 CameraActivity.safetyMode） ====================
+
+    /** 进入安全交底拍照：把表头注入交底水印，取景/预览/烧制同源 */
+    fun startSafetyCapture(header: com.engcamera.workspace.SafetyHeader) {
+        _safetyState.value = com.engcamera.camera.SafetyCaptureState(active = true, header = header)
+        com.engcamera.legacy.LegacyWatermarkBridge.applySafetyHeader(header)
+        _ui.update {
+            it.copy(
+                confirmation = null,
+                confirmBitmap = null,
+                toast = "已进入安全交底拍照，水印已自动带上交底信息",
+            )
+        }
+    }
+
+    fun setSafetySubType(subType: String) {
+        _safetyState.update { it.copy(subType = subType) }
+    }
+
+    fun updateSafetyPhotoSubType(photoId: String, subType: String) {
+        _safetyState.update { st ->
+            st.copy(batch = st.batch.map { if (it.id == photoId) it.copy(subType = subType) else it })
+        }
+    }
+
+    fun removeSafetyPhoto(photoId: String) {
+        _safetyState.update { st -> st.copy(batch = st.batch.filterNot { it.id == photoId }) }
+    }
+
+    /** 返回表头页（保留已拍批次），再进拍照时继续累加 */
+    fun backToSafetyForm() {
+        _safetyState.update { it.copy(active = false) }
+        com.engcamera.legacy.LegacyWatermarkBridge.restoreAfterSafety()
+    }
+
+    fun resumeSafetyCapture() {
+        val header = _safetyState.value.header ?: return
+        _safetyState.update { it.copy(active = true) }
+        com.engcamera.legacy.LegacyWatermarkBridge.applySafetyHeader(header)
+    }
+
+    fun exitSafetyCapture() {
+        _safetyState.value = com.engcamera.camera.SafetyCaptureState()
+        com.engcamera.legacy.LegacyWatermarkBridge.restoreAfterSafety()
+    }
+
+    /** 烧录交底水印并加入批次：本地相册留存 + 缓存水印/原图，不走普通上传队列 */
+    private suspend fun burnSafetyPhoto(
+        tempFile: File,
+        mirror: Boolean,
+        effective: WatermarkState,
+        capturedValues: DynamicValues,
+    ) = withContext(Dispatchers.IO) {
+        val upright = decodeUpright(tempFile, mirror = mirror)
+        val takenAt = System.currentTimeMillis()
+        try {
+            val (out, ticket) = com.engcamera.legacy.LegacyWatermarkBridge.capture(upright, effective)
+            try {
+                val saveOrigin = container.repository.saveOriginal.value
+                if (saveOrigin) {
+                    runCatching { MediaSaver.saveBitmap(context, upright, takenAt, treeUri = saveTreeUri()) }
+                }
+                MediaSaver.saveBitmap(context, out, takenAt + 1000, treeUri = saveTreeUri())
+                runCatching {
+                    submitAntiFake(ticket, com.engcamera.legacy.LegacyWatermarkBridge.currentAddress())
+                    container.backend.photoBeat()
+                }
+                val q = container.uploadQueue
+                val wmPath = q.cacheBitmap("safe", out) ?: error("交底水印图缓存失败")
+                val originPath = if (saveOrigin) q.cacheBitmap("safeo", upright).orEmpty() else ""
+                val thumb = Bitmap.createScaledBitmap(
+                    out,
+                    (out.width / 8).coerceAtLeast(1),
+                    (out.height / 8).coerceAtLeast(1),
+                    true,
+                )
+                val item = com.engcamera.workspace.SafetyPhotoItem(
+                    wmPath = wmPath,
+                    originPath = originPath,
+                    subType = _safetyState.value.subType,
+                    thumb = thumb,
+                )
+                _safetyState.update { it.copy(batch = it.batch + item) }
+                _ui.update { it.copy(toast = "已加入交底（共 ${_safetyState.value.batch.size} 张）") }
+            } finally {
+                if (out !== upright) out.recycle()
+            }
+        } finally {
+            upright.recycle()
+            tempFile.delete()
+        }
+    }
+
+    /**
+     * 提交整次安全交底：逐张入离线队列（带 safetyBatchId）→ 全部上传完成后由
+     * UploadQueue 自动调 safety/create（对齐老项目 submitSafety + SafetyBatchManager）。
+     */
+    fun submitSafetyCapture() = viewModelScope.launch(Dispatchers.IO) {
+        val st = _safetyState.value
+        val header = st.header ?: return@launch
+        if (st.submitting) return@launch
+        if (st.batch.size < 2) {
+            _ui.update { it.copy(toast = "安全交底至少需要 2 张照片（签字交底单 + 全体参与人员）") }
+            return@launch
+        }
+        if (!com.engcamera.backend.ApiClient.isLoggedIn()) {
+            _ui.update { it.copy(toast = "请先登录后再提交安全交底") }
+            return@launch
+        }
+        _safetyState.update { it.copy(submitting = true) }
+        val batchId = com.engcamera.workspace.SafetyBatchStore.newBatchId()
+        val coords = locationSource.coordinates.value
+        val tasks = st.batch.map { item ->
+            com.engcamera.backend.UploadTask(
+                wmPath = item.wmPath,
+                originPath = item.originPath,
+                teamId = 0,
+                projectId = 0,
+                waterInfo = com.engcamera.legacy.LegacyWatermarkBridge.buildWaterInfoText(),
+                address = com.engcamera.legacy.LegacyWatermarkBridge.currentAddress(),
+                lng = coords.second.toString(),
+                lat = coords.first.toString(),
+                weather = com.engcamera.legacy.LegacyWatermarkBridge.currentWeather(),
+                source = "safety",
+                safetyBatchId = batchId,
+                safetySubType = item.subType,
+            )
+        }
+        com.engcamera.workspace.SafetyBatchStore.save(context, batchId, header.toJson(), tasks.map { it.id })
+        tasks.forEach { container.uploadQueue.enqueue(it) }
+        _safetyState.value = com.engcamera.camera.SafetyCaptureState()
+        com.engcamera.legacy.LegacyWatermarkBridge.restoreAfterSafety()
+        container.uploadQueue.process(container.backend)
+        _ui.update { it.copy(toast = "已提交 ${tasks.size} 张安全交底照片，将在有网络时上传") }
+    }
+
+    /**
+     * 防伪码落盘保存：未登录/断网拍照同样先入队，登录后由 AntiFakeQueue 自动上报后台验真，
+     * 避免不登录时防伪码成为摆设。
+     */
+    private suspend fun submitAntiFake(
+        ticket: com.sy.camera.utils.AntiFakeCode.Ticket?,
+        address: String,
+    ) {
+        if (ticket == null || ticket.code.isBlank()) return
+        val body = org.json.JSONObject().apply {
+            put("code", ticket.code)
+            put("time", ticket.timeMs)
+            put("geo", ticket.geo)
+            put("dev", ticket.dev)
+            put("nonce", ticket.nonce)
+            put("address", address)
+        }
+        container.antiFakeQueue.enqueue(body)
+        if (com.engcamera.backend.ApiClient.isLoggedIn()) {
+            runCatching { container.backend.antifakeReport(body).getOrThrow() }
+                .onSuccess { container.antiFakeQueue.remove(ticket.code) }
+        }
+    }
+
+    /**
+     * 老项目同步逻辑：团队模式下拍照直接上传该团队（无需开个人同步开关）；
+     * 个人模式下由「拍照同步」(set_sync) 控制。缓存到私有目录后入队，断网自动续传。
+     */
+    private suspend fun enqueueLegacyUpload(
+        watermarked: Bitmap,
+        originalFile: File? = null,
+        mirror: Boolean = false,
+    ) {
+        val teamId = com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId()
+        val sync = com.engcamera.legacy.LegacyWatermarkBridge.syncEnabled()
+        if (teamId <= 0 && !sync) return
+        if (!com.engcamera.backend.ApiClient.isLoggedIn()) return
+        val q = container.uploadQueue
+        val wmPath = q.cacheBitmap("wm", watermarked) ?: return
+        // 对齐老项目：水印图 + 原图一起上传（后台按 original 字段保存 original_url）
+        val origin = originalFile?.let { runCatching { decodeUpright(it, mirror = mirror) }.getOrNull() }
+        val originPath = origin?.let { q.cacheBitmap("origin", it) }.orEmpty()
+        origin?.recycle()
+        val coords = locationSource.coordinates.value
+        val task = com.engcamera.backend.UploadTask(
+            wmPath = wmPath,
+            originPath = originPath,
+            teamId = teamId,
+            projectId = com.engcamera.legacy.LegacyWatermarkBridge.currentProjectId(),
+            waterInfo = com.engcamera.legacy.LegacyWatermarkBridge.buildWaterInfoText(),
+            address = com.engcamera.legacy.LegacyWatermarkBridge.currentAddress(),
+            lng = coords.second.toString(),
+            lat = coords.first.toString(),
+            weather = com.engcamera.legacy.LegacyWatermarkBridge.currentWeather(),
+            source = com.engcamera.legacy.LegacyWatermarkBridge.currentCaptureSource(),
+        )
+        runCatching { q.enqueueAndProcess(task, container.backend) }
+    }
+
+    /** 防伪码统一用老项目原版 HMAC 算法（16 位，与后台 AntiFakeService 一致） */
     private fun antiFakeCodeFor(state: WatermarkState, pristine: Bitmap, values: DynamicValues): String? {
         if (!state.marksEnabled || !state.antiFake) return null
         val manual = state.antiFakeCode.trim()
         if (manual.length == AntiCounterfeit.LENGTH) return manual
-        return runCatching {
-            val stamp = state.navigationStamp(values) ?: return@runCatching AntiCounterfeit.compute(pristine)
-            val w = pristine.width
-            val h = pristine.height
-            // 右下格避让品牌与防伪行。用空画布量出高度，其他八格不必测量。
-            val inset = if (stamp.position == 8) {
-                WatermarkRenderer.drawFrameMarks(Canvas(), w, h, state, AntiCounterfeit.PLACEHOLDER, null)
-            } else 0f
-            val patch = NavigationQrRenderer.fingerprintOverlay(
-                pristine, stamp.url, stamp.position, inset, stamp.style,
-                fixedFonts = TemplateFonts.enabled(state.style.layout),
-            )
-            try {
-                AntiCounterfeit.compute(pristine, patch)
-            } finally {
-                patch?.bitmap?.recycle()
-            }
-        }.getOrNull()
+        return com.engcamera.legacy.LegacyWatermarkBridge.currentAntiFakeCode()
     }
 
     // ---------- 录像 ----------
@@ -2237,6 +2512,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
      * 冻结的是"用哪份设置"，不是"何时编码"。
      */
     fun takeCollagePhoto() {
+        if (!checkRequiredFields()) return
         val st = _ui.value
         if (!st.collageMode || st.collageCapturing || st.collageSaving) return
         val e = engine ?: run {
@@ -2581,7 +2857,6 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
                 kotlinx.coroutines.runBlocking { container.repository.persistStateToDisk() }
             }
         }
-        qrPlugin.release()
         runCatching { shutterPlayer?.release() }
         shutterPlayer = null
         super.onCleared()
@@ -2590,8 +2865,6 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     private companion object {
         /** 限制成片最大边长，防 OOM（计划书 9） */
         const val MAX_SIDE = 4096
-        const val COOLDOWN_MS = 3_000L
-        const val BUBBLE_AUTO_HIDE_MS = 8_000L
         /** 录像屏保触发空闲时长（用户需求 2026-11-22：开始录像超 1 分钟没人操作） */
         const val SCREEN_SAVER_IDLE_MS = 60_000L
         /** 视频扩展名（个别 provider 不给 MIME 时的兜底判定） */

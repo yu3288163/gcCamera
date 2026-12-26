@@ -96,8 +96,14 @@ data class CollageSettings(
     val fieldValues: Map<String, String> = emptyMap(),
     val fieldEnabled: Map<String, Boolean> = emptyMap(),
     val keepCameraOriginals: Boolean = false,
+    /** 用户自定义字段（支持新增多个，如「值班是否正常」），与内置字段共同渲染 */
+    val customFields: List<CollageFieldDef> = emptyList(),
 ) {
     val template: CollageTemplate get() = CollageTemplate.fromId(templateId)
+
+    /** 模板内置字段 + 用户自定义字段 */
+    fun allFieldsOf(tpl: CollageTemplate = template): List<CollageFieldDef> =
+        fieldsOf(tpl) + customFields
 
     /** 生成确认和实际写入使用相同的来源判断，按最终顺序处理。 */
     fun originalsFor(items: List<CollageItem>): List<CollageItem> =

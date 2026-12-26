@@ -150,6 +150,8 @@ object CollageRenderer {
         val infoRows: List<Pair<String, String>>,
         val noteLabel: String,
         val noteLines: List<String>,
+        /** 自定义字段行（非红头模板在页脚左对齐绘制） */
+        val extraLines: List<String> = emptyList(),
         val signText: String,
         /** 新版固定等格布局（true 时 cells 是格子矩形，照片需等比内嵌 + 留白填充） */
         val fixedGrid: Boolean = false,
@@ -255,7 +257,7 @@ object CollageRenderer {
 
     /** 该模板的页眉日期是否启用（红色客户默认开、红色工作默认关） */
     private fun headerDateOn(tpl: CollageTemplate, settings: CollageSettings): Boolean {
-        val def = CollageSettings.fieldsOf(tpl).firstOrNull { it.key == "date" } ?: return false
+        val def = settings.allFieldsOf(tpl).firstOrNull { it.key == "date" } ?: return false
         return settings.enabledOf(def)
     }
 
@@ -318,7 +320,7 @@ object CollageRenderer {
         val headerH = fixedHeaderH(tpl, pageW, headerDateOn(tpl, settings))
 
         // ---- 文字内容 ----
-        val noteDef = CollageSettings.fieldsOf(tpl).firstOrNull { it.key == "note" }
+        val noteDef = settings.allFieldsOf(tpl).firstOrNull { it.key == "note" }
         val noteOn = noteDef != null && settings.enabledOf(noteDef)
         val noteLabel = if (noteOn) "${I18n.t("备注")}：" else ""
         val noteText = if (noteOn) settings.valueOf(noteDef!!) else ""
@@ -326,12 +328,13 @@ object CollageRenderer {
         val noteMaxW = (pageW - 2 * margin - notePaint.measureText(noteLabel)).coerceAtLeast(pageW * 0.2f)
         val noteLines = if (noteOn) wrapText(notePaint, noteText, noteMaxW) else emptyList()
         val noteLH = (pageW * 0.0235f * 1.75f).roundToInt()
+        val extraLines = customFooterLines(tpl, settings, pageW, margin, notePaint)
 
         val headerDate = fixedHeaderDate(tpl, settings, items)
 
         val gridTop = headerH
         val gridH = (rows * cellH).roundToInt() + (rows - 1) * gap
-        val footerH = noteLines.size * noteLH
+        val footerH = (noteLines.size + extraLines.size) * noteLH
         val pageH = gridTop + gridH + gap * 2 + footerH + margin
 
         // ---- 逐格落矩形（全页统一尺寸，左对齐 + 末行居中）----
@@ -374,19 +377,55 @@ object CollageRenderer {
             infoRows = emptyList(),
             noteLabel = noteLabel,
             noteLines = noteLines,
+            extraLines = extraLines,
             signText = "",
             fixedGrid = true,
             fill = tpl.fill,
         )
     }
 
-    /** 新版页脚高（只有备注折行，无落款） */
+    /** 自定义字段折行文本（非红头模板在页脚显示；红头模板的自定义字段走页眉信息行） */
+    private fun customFooterLines(
+        tpl: CollageTemplate,
+        settings: CollageSettings,
+        pageW: Int,
+        margin: Int,
+        paint: android.graphics.Paint,
+    ): List<String> {
+        if (tpl.isRedHeader) return emptyList()
+        val out = ArrayList<String>()
+        val maxW = (pageW - 2 * margin).toFloat().coerceAtLeast(pageW * 0.2f)
+        for (def in settings.customFields) {
+            if (!settings.enabledOf(def)) continue
+            val label = def.label.trim().ifBlank { "自定义" }
+            val v = settings.valueOf(def)
+            if (v.isBlank()) continue
+            out.addAll(wrapText(paint, "$label：$v", maxW))
+        }
+        return out
+    }
+
+    /** 自定义字段行数粗估（28 字一行），用于页高预算 */
+    private fun customFooterLineEst(tpl: CollageTemplate, settings: CollageSettings): Int {
+        if (tpl.isRedHeader) return 0
+        return settings.customFields.sumOf { def ->
+            if (!settings.enabledOf(def)) 0
+            else {
+                val v = settings.valueOf(def)
+                if (v.isBlank()) 0
+                else max(1, (def.label.trim().length + 1 + v.length + 27) / 28)
+            }
+        }
+    }
+
+    /** 新版页脚高（备注 + 自定义字段折行，无落款） */
     private fun fixedFooterH(tpl: CollageTemplate, pageW: Int, settings: CollageSettings): Int {
-        val noteDef = CollageSettings.fieldsOf(tpl).firstOrNull { it.key == "note" } ?: return 0
-        if (!settings.enabledOf(noteDef)) return 0
+        val noteDef = settings.allFieldsOf(tpl).firstOrNull { it.key == "note" }
         val noteLH = (pageW * 0.0235f * 1.75f).roundToInt()
-        val est = max(1, (settings.valueOf(noteDef).length + 27) / 28)
-        return est * noteLH
+        val noteEst = if (noteDef != null && settings.enabledOf(noteDef)) {
+            max(1, (settings.valueOf(noteDef).length + 27) / 28)
+        } else 0
+        return (noteEst + customFooterLineEst(tpl, settings)) * noteLH
     }
 
     /** 新版页眉里的日期文本（红色客户/红色工作支持；关闭或蓝版返回空） */
@@ -395,7 +434,7 @@ object CollageRenderer {
         settings: CollageSettings,
         items: List<CollageItem>,
     ): String {
-        val def = CollageSettings.fieldsOf(tpl).firstOrNull { it.key == "date" } ?: return ""
+        val def = settings.allFieldsOf(tpl).firstOrNull { it.key == "date" } ?: return ""
         if (!settings.enabledOf(def)) return ""
         // 参考图版式：2026年11月15日（中文模板）；英文环境退回 ISO 短日期
         val iso = autoValueOf(def, items)
@@ -486,13 +525,14 @@ object CollageRenderer {
 
         // ---- 文字内容（先排版，页高依赖折行结果）----
         val infoRows = buildInfoRows(tpl, settings, items)
-        val noteDef = CollageSettings.fieldsOf(tpl).firstOrNull { it.key == "note" }
+        val noteDef = settings.allFieldsOf(tpl).firstOrNull { it.key == "note" }
         val noteOn = noteDef != null && settings.enabledOf(noteDef)
         val noteLabel = if (noteOn) "${I18n.t("备注")}：" else ""
         val noteText = if (noteOn) settings.valueOf(noteDef!!) else ""
         val notePaint = bodyPaint(pageW * 0.0235f)
         val noteMaxW = (pageW - 2 * margin - notePaint.measureText(noteLabel)).coerceAtLeast(pageW * 0.2f)
         val noteLines = if (noteOn) wrapText(notePaint, noteText, noteMaxW) else emptyList()
+        val extraLines = customFooterLines(tpl, settings, pageW, margin, notePaint)
 
         val signText = buildSignText(tpl, settings)
 
@@ -506,7 +546,7 @@ object CollageRenderer {
             bandH + dividerH(tpl, pageW) + (pageW * 0.020f).roundToInt() +
                 infoRows.size * infoLH + (pageW * 0.012f).roundToInt()
         }
-        val footerH = noteLines.size * noteLH + signH
+        val footerH = (noteLines.size + extraLines.size) * noteLH + signH
 
         val gridH = rowLayouts.sumOf { it.height } + (rows - 1) * gap
         val gridTop = margin + headerH
@@ -561,6 +601,7 @@ object CollageRenderer {
             infoRows = infoRows,
             noteLabel = noteLabel,
             noteLines = noteLines,
+            extraLines = extraLines,
             signText = signText,
         )
     }
@@ -581,10 +622,11 @@ object CollageRenderer {
         val infoLH = (pageW * 0.0245f * 2.4f).roundToInt()
         val noteLH = (pageW * 0.0235f * 1.75f).roundToInt()
         val infoCount = buildInfoRows(tpl, settings, emptyList()).size
-        val noteDef = CollageSettings.fieldsOf(tpl).firstOrNull { it.key == "note" }
+        val noteDef = settings.allFieldsOf(tpl).firstOrNull { it.key == "note" }
         val noteOn = noteDef != null && settings.enabledOf(noteDef)
         // 备注按 28 字一行粗估（够用了：估算偏大只会让缩放略保守一点）
-        val noteLineEst = if (noteOn) max(1, (settings.valueOf(noteDef!!).length + 27) / 28) else 0
+        val noteLineEst = (if (noteOn) max(1, (settings.valueOf(noteDef!!).length + 27) / 28) else 0) +
+            customFooterLineEst(tpl, settings)
         val headerH = if (!tpl.isRedHeader) 0 else {
             bandH + dividerH(tpl, pageW) + (pageW * 0.020f).roundToInt() +
                 infoCount * infoLH + (pageW * 0.012f).roundToInt()
@@ -615,7 +657,7 @@ object CollageRenderer {
         items: List<CollageItem>,
     ): List<Pair<String, String>> {
         val rows = ArrayList<Pair<String, String>>()
-        for (def in CollageSettings.fieldsOf(tpl)) {
+        for (def in settings.allFieldsOf(tpl)) {
             if (def.key == "note" || def.key == "signer" || def.key == "reporter") continue
             if (def.key == "date" && tpl == CollageTemplate.VISIT) continue
             if (!settings.enabledOf(def)) continue
@@ -640,7 +682,7 @@ object CollageRenderer {
 
     /** 红头带右侧的日期（客户拜访版式；字段关闭时留空） */
     private fun bandDateOf(settings: CollageSettings, items: List<CollageItem>): String {
-        val def = CollageSettings.fieldsOf(CollageTemplate.VISIT).first { it.key == "date" }
+        val def = settings.allFieldsOf(CollageTemplate.VISIT).first { it.key == "date" }
         return if (settings.enabledOf(def)) autoValueOf(def, items) else ""
     }
 
@@ -651,7 +693,7 @@ object CollageRenderer {
             CollageTemplate.REPORT -> "reporter"
             else -> return ""
         }
-        val def = CollageSettings.fieldsOf(tpl).firstOrNull { it.key == key } ?: return ""
+        val def = settings.allFieldsOf(tpl).firstOrNull { it.key == key } ?: return ""
         if (!settings.enabledOf(def)) return ""
         val v = settings.valueOf(def)
         return if (v.isBlank()) "${I18n.t(def.label)}：____________" else "${I18n.t(def.label)}：$v"
@@ -918,6 +960,14 @@ object CollageRenderer {
                 canvas.drawText(line, textX, y + i * noteLH + baselineShift, np)
             }
             y += L.noteLines.size * noteLH
+        }
+        if (L.extraLines.isNotEmpty()) {
+            val ep = bodyPaint(noteSize)
+            val baselineShift = noteSize * 0.85f
+            L.extraLines.forEachIndexed { i, line ->
+                canvas.drawText(line, m, y + i * noteLH + baselineShift, ep)
+            }
+            y += L.extraLines.size * noteLH
         }
 
         // 落款：右下红小字（仅旧版红头模板）

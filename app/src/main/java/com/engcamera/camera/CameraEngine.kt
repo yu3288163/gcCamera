@@ -15,7 +15,6 @@ import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.CameraInfo
@@ -45,8 +44,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -85,7 +82,6 @@ class CameraEngine(
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
-    private var analysisExecutor: ExecutorService? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var lastBindKey: String? = null
 
@@ -499,21 +495,18 @@ class CameraEngine(
     fun bind(
         previewView: PreviewView,
         videoMode: Boolean,
-        analyzer: ImageAnalysis.Analyzer?,
         force: Boolean = false,
     ): Boolean {
         val p = provider ?: return false
         val ratio = frameRatio
         val displayRotation = previewView.display?.rotation ?: android.view.Surface.ROTATION_0
         val viewportRatio = Rational(ratio.portraitWidth, ratio.portraitHeight)
-        val scan = !videoMode && analyzer != null
         val output = if (videoMode) videoQuality.preferenceKey else "photo:${photoQuality?.preferenceKey}"
-        val bindKey = "$frontCamera|$selectedLensId|$output|$ratio|$displayRotation|$scan"
+        val bindKey = "$frontCamera|$selectedLensId|$output|$ratio|$displayRotation"
         if (!force && bindKey == lastBindKey && camera != null) return true
         meteringFactory = previewView.meteringPointFactory
 
         fun attempt(plan: CameraStreamPlan): Camera? {
-            var analysis: ImageAnalysis? = null
             return try {
                 p.unbindAll()
                 val preview = Preview.Builder().setResolutionSelector(resolution4x3(plan.native4x3)).build()
@@ -527,16 +520,6 @@ class CameraEngine(
                         group.addUseCase(it)
                     }
                 val video = if (plan.video) createVideo(plan.native4x3).also(group::addUseCase) else null
-                if (plan.analysis && analyzer != null) {
-                    val exec = analysisExecutor
-                        ?: Executors.newSingleThreadExecutor().also { analysisExecutor = it }
-                    analysis = ImageAnalysis.Builder()
-                        .setResolutionSelector(resolution4x3(nativeOnly = false))
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-                    analysis.setAnalyzer(exec, analyzer)
-                    group.addUseCase(analysis)
-                }
                 if (plan.sharedViewport) {
                     // ViewPort 使用锁定的显示方向，成片旋转独立跟随持机方向。
                     group.setViewPort(
@@ -560,7 +543,6 @@ class CameraEngine(
                 videoCapture = video
                 bound
             } catch (e: Exception) {
-                analysis?.clearAnalyzer()
                 Log.w(TAG, "bind failed ($plan)", e)
                 null
             }
@@ -568,7 +550,7 @@ class CameraEngine(
 
         imageCapture = null
         videoCapture = null
-        camera = cameraStreamPlans(ratio, videoMode, scan).firstNotNullOfOrNull(::attempt)
+        camera = cameraStreamPlans(ratio, videoMode).firstNotNullOfOrNull(::attempt)
         lastBindKey = if (camera != null) bindKey else null
         observeZoom()
         return camera != null
@@ -649,8 +631,6 @@ class CameraEngine(
     fun release() {
         zoomObservedInfo?.let { old -> zoomObserver?.let { old.zoomState.removeObserver(it) } }
         unbind()
-        analysisExecutor?.shutdown()
-        analysisExecutor = null
     }
 
     private companion object {

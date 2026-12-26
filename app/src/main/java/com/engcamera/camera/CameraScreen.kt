@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderShared
 import androidx.compose.material.icons.filled.Grid3x3
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.NorthEast
@@ -149,6 +150,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -187,6 +190,53 @@ private val CameraUiState.widePreview: Boolean
     get() = frameRatio == FrameRatio.WIDE && !annotating && !confirming
 
 /**
+ * 二开顶栏图标按钮：沿用 engCamera 原来的点击区与位置，仅给图标套统一的
+ * 圆形浅底 + 工程蓝细描边，与底栏、快门、水印卡形成同一套视觉语言。
+ */
+@Composable
+private fun CameraTopIconButton(
+    onClick: () -> Unit,
+    active: Boolean,
+    rot: Int,
+    contentDescription: String,
+    compact: Boolean = false,
+    icon: @Composable () -> Unit,
+) {
+    val accent = com.engcamera.ui.theme.EngBlueLight
+    val shell = if (compact) 34.dp else 36.dp
+    Box(
+        modifier = Modifier
+            .size(if (compact) 40.dp else 48.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .semantics(mergeDescendants = true) { this.contentDescription = contentDescription },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(shell)
+                .clip(CircleShape)
+                .background(
+                    if (active) accent.copy(alpha = 0.26f)
+                    else Color.White.copy(alpha = 0.10f),
+                )
+                .border(
+                    1.dp,
+                    if (active) accent.copy(alpha = 0.70f)
+                    else Color.White.copy(alpha = 0.22f),
+                    CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            icon()
+        }
+    }
+}
+
+/**
  * 相机主页（计划书 3.2）。
  * 重力响应规则（用户确认 2026-10-10）：布局与控件位置完全固定不变，
  * 仅每个图标/控件自身的角度随重力旋转 90°（0/±90/180）。
@@ -197,6 +247,7 @@ fun CameraScreen(
     // v0.6.58：水印编辑器改为**本页内嵌面板**（不再导航到独立页面），
     // 这个回调保留只为调用方签名兼容，当前未使用。
     onOpenEditor: () -> Unit = {},
+    onOpenWorkspace: () -> Unit = {},
 ) {
     val vm: CameraViewModel = viewModel()
     val context = LocalContext.current
@@ -241,6 +292,34 @@ fun CameraScreen(
         )
     }
     var pendingQuickRecord by remember { mutableStateOf(false) }
+    // 原项目「模板管理 / 新建模板」（TemplateActivity）：对接后台，未登录隐藏入口
+    var showTemplateBuilder by remember { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = showTemplateBuilder) { showTemplateBuilder = false }
+    // 安全交底在线拍照：NONE=普通相机 / FORM=填交底表头 / CAPTURE=连续拍照批次
+    var safetyStage by remember { mutableStateOf("NONE") }
+    var safetyHeaderDraft by remember { mutableStateOf(com.engcamera.workspace.SafetyHeader()) }
+    // 已拍交底照片全屏查看下标（-1 = 不显示）
+    var safetyViewerIndex by remember { mutableIntStateOf(-1) }
+    val safety by vm.safetyState.collectAsState()
+    // 提交成功后 ViewModel 清空安全状态，自动回到普通相机界面
+    androidx.compose.runtime.LaunchedEffect(safety.active, safety.header, safety.batch.size) {
+        if (!safety.active && safety.header == null && safety.batch.isEmpty() && safetyStage != "NONE") {
+            safetyStage = "NONE"
+        }
+    }
+    androidx.activity.compose.BackHandler(enabled = safetyStage != "NONE") {
+        if (safetyViewerIndex >= 0) {
+            safetyViewerIndex = -1
+        } else {
+            when (safetyStage) {
+                "CAPTURE" -> safetyStage = "FORM"
+                else -> {
+                    safetyStage = "NONE"
+                    vm.exitSafetyCapture()
+                }
+            }
+        }
+    }
 
     fun openAppSettings() {
         val intent = Intent(
@@ -420,6 +499,8 @@ fun CameraScreen(
         } else {
             var showSettings by remember { mutableStateOf(false) }
             var showProjectGroups by remember { mutableStateOf(false) }
+            var showLegacyFieldEdit by remember { mutableStateOf(false) }
+            var pendingLegacyEditor by remember { mutableStateOf(false) }
             // ---------- 主页左右滑动（v0.6.55，用户需求 2026-12-04） ----------
             // 下半区（快门那一带的黑色 UI）往左滑 = 跟手拉出设置抽屉；往右滑 = 跟手
             // 拉出水印编辑器（从屏幕左缘滑入，不再是凭空闪现）。
@@ -552,6 +633,8 @@ fun CameraScreen(
                 when {
                     // 倒计时进行中：再按一次 = 取消本次拍摄
                     delayRemaining > 0 -> cancelDelay()
+                    // 延时拍照开始前先校验后台必填项，避免等 N 秒后才提示
+                    delaySeconds > 0 && !vm.ui.value.videoMode && !vm.checkRequiredFields() -> Unit
                     delaySeconds > 0 -> {
                         val total = delaySeconds
                         delayPending = action
@@ -658,7 +741,7 @@ fun CameraScreen(
                     val generation = ++bindGeneration
                     // 此闭包比单次重组活得久，切模式和长按录像都要读即时状态。
                     val video = vm.ui.value.videoMode
-                    val bound = engine.bind(previewView, video, vm.barcodeAnalyzer(), force = attempt > 0)
+                    val bound = engine.bind(previewView, video, force = attempt > 0)
                     if (!bound && video && vm.ui.value.canChangeFrameRatio) {
                         // 镜头不支持任何录像组合时恢复拍照会话，避免停留在黑屏的录像页。
                         vm.showToast(I18n.t("录像启动失败"))
@@ -712,7 +795,6 @@ fun CameraScreen(
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_RESUME -> {
-                            vm.qrPlugin.resume()
                             // 相机由 bindToLifecycle 随生命周期自动恢复，这里只启动传感器与刷新缩略图
                             if (cameraGranted) {
                                 vm.startSensors()
@@ -1015,7 +1097,9 @@ fun CameraScreen(
                 swipeScope.launch { editorFraction.animateTo(0f, tween(200)) }
             }
             val live = !ui.annotating && !ui.confirming
-            val below = live && effective.photoFooter && !ui.videoMode && !ui.recording
+            // 实时取景水印统一由老项目 WatermarkView 绘制，禁用 engCamera 的 photoFooter：
+            // 否则进过 engCamera 水印编辑器后，它的底部水印会顶掉老水印卡并导致成片样式不一致。
+            val below = false
             CameraViewportLayout(
                 modifier = panelSwipes,
                 ratio = ui.frameRatio,
@@ -1034,14 +1118,20 @@ fun CameraScreen(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            IconButton(onClick = { vm.cycleFlash() }) {
+                            // 二开视觉统一：顶栏图标统一圆形浅底 + 工程蓝细描边，位置与点击区不变
+                            CameraTopIconButton(
+                                onClick = { vm.cycleFlash() },
+                                active = ui.flashIndex != 0,
+                                rot = rot,
+                                contentDescription = I18n.t("闪光灯"),
+                            ) {
                                 Icon(
                                     imageVector = when (ui.flashIndex) {
                                         1 -> Icons.Default.FlashOn
                                         2 -> Icons.Default.FlashAuto
                                         else -> Icons.Default.FlashOff
                                     },
-                                    contentDescription = I18n.t("闪光灯"),
+                                    contentDescription = null,
                                     tint = if (ui.flashIndex == 0) {
                                         MaterialTheme.colorScheme.onSurface
                                     } else {
@@ -1052,19 +1142,21 @@ fun CameraScreen(
                             }
                             Spacer(Modifier.weight(1f))
                             // 全屏水印快捷入口（v0.6.55，用户需求 2026-12-04）：开启时出现在
-                            // 延时图标左边（两个都开时并排显示）。用 40dp 小尺寸 IconButton +
-                            // 负间距把两枚图标的视觉间距收紧——默认 48dp 点击区并排会显得很空
+                            // 延时图标左边（两个都开时并排显示）
                             if (fullScreenWatermark.enabled) {
-                                IconButton(
+                                CameraTopIconButton(
                                     onClick = openFullScreenDialog,
-                                    modifier = Modifier.size(40.dp),
+                                    active = true,
+                                    rot = rot,
+                                    compact = true,
+                                    contentDescription = I18n.t("全屏水印设置"),
                                 ) {
                                     Icon(
                                         Icons.Default.GridOn,
-                                        contentDescription = I18n.t("全屏水印设置"),
+                                        contentDescription = null,
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier
-                                            .size(22.dp)
+                                            .size(20.dp)
                                             .rotate(rot.toFloat()),
                                     )
                                 }
@@ -1073,24 +1165,32 @@ fun CameraScreen(
                             // 出现在设置齿轮左边，点按直接调延时设置弹窗——方便快速改秒数。
                             // 未启用时不占位（设置里的卡片负责开启）
                             if (delaySeconds > 0) {
-                                IconButton(
+                                CameraTopIconButton(
                                     onClick = { showDelayDialog = true },
-                                    modifier = Modifier.size(40.dp),
+                                    active = true,
+                                    rot = rot,
+                                    compact = true,
+                                    contentDescription = I18n.t("延时拍照设置"),
                                 ) {
                                     Icon(
                                         Icons.Default.AvTimer,
-                                        contentDescription = I18n.t("延时拍照设置"),
+                                        contentDescription = null,
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier
-                                            .size(22.dp)
+                                            .size(20.dp)
                                             .rotate(rot.toFloat()),
                                     )
                                 }
                             }
-                            IconButton(onClick = { showSettings = true }) {
+                            CameraTopIconButton(
+                                onClick = { showSettings = true },
+                                active = false,
+                                rot = rot,
+                                contentDescription = I18n.t("设置"),
+                            ) {
                                 Icon(
                                     Icons.Default.Settings,
-                                    contentDescription = I18n.t("设置"),
+                                    contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.rotate(rot.toFloat()),
                                 )
@@ -1128,15 +1228,42 @@ fun CameraScreen(
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                             )
                         } else {
-                            Text(
-                                I18n.t(modeTitle),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                // 标题不随重力旋转（用户反馈 2026-11-10）：它是界面标签不是
-                                // 取景画面上的浮层，横持时应保持正立可读
+                            // 二开标识：保留原「拍照/录像/…」标题文案与居中位置，
+                            // 右侧加一枚工程蓝微标，一眼区分二开版本，不侵占任何操作区
+                            Row(
                                 modifier = Modifier.align(Alignment.Center),
-                            )
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    I18n.t(modeTitle),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(
+                                            com.engcamera.ui.theme.EngBlue.copy(alpha = 0.90f),
+                                        )
+                                        .border(
+                                            0.75.dp,
+                                            com.engcamera.ui.theme.EngBlueLight.copy(alpha = 0.75f),
+                                            RoundedCornerShape(5.dp),
+                                        )
+                                        .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                                ) {
+                                    Text(
+                                        "工程版",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                         }
                     }
                 },
@@ -1183,6 +1310,13 @@ fun CameraScreen(
                             EditorBackdrop.capture(previewView, mirrored = previewFlip)
                             openEditorPanel()
                         }
+                        // 「现场项目字段」弹窗里点「更多模板」→ 关弹窗后打开水印编辑器
+                        LaunchedEffect(pendingLegacyEditor) {
+                            if (pendingLegacyEditor) {
+                                pendingLegacyEditor = false
+                                editWatermark()
+                            }
+                        }
                         val ar = ui.frameRatio.portraitAspect
                         val footer = if (below) rememberPhotoFooter(
                             previewState, previewDynamic, if (rot % 180 == 0) ar else 1f / ar,
@@ -1209,13 +1343,21 @@ fun CameraScreen(
                                 onSelectImage = { selectedImageId = it },
                                 onImageTouch = { imageTouchGuard.value = true },
                                 onWatermarkTouch = { watermarkTouchGuard.value = true },
+                                // 点击老水印卡片打开「现场项目字段」填写弹窗（获取/自定义填写必填项）
+                                onLegacyFieldEdit = {
+                                    pendingLegacyEditor = false
+                                    showLegacyFieldEdit = true
+                                },
                             )
                         }
                     }
                 },
                 controls = {
                     if (live) {
-                        PreviewControls(vm, ui, rot, collageSettings.columns, collageSettings.template, delayRemaining)
+                        PreviewControls(
+                            vm, ui, rot, collageSettings.columns, collageSettings.template, delayRemaining,
+                            showSceneChip = safetyStage != "CAPTURE",
+                        )
                     }
                 },
                 hint = {
@@ -1241,6 +1383,34 @@ fun CameraScreen(
                     }
                 },
                 bottomBar = {
+                    if (safetyStage == "CAPTURE") {
+                        // 安全交底在线拍照：隐藏普通底部控制条，改用交底批次面板（对齐老项目 overlay_safety_batch）
+                        com.engcamera.workspace.SafetyCapturePanel(
+                            batch = safety.batch,
+                            subType = safety.subType,
+                            submitting = safety.submitting,
+                            onChangeSubType = vm::setSafetySubType,
+                            onOpenViewer = { safetyViewerIndex = it },
+                            onSubmit = vm::submitSafetyCapture,
+                            onBackToForm = {
+                                safetyStage = "FORM"
+                                vm.backToSafetyForm()
+                            },
+                            shutter = { mod ->
+                                Shutter(
+                                    ui = ui,
+                                    vm = vm,
+                                    startRecordingWithPermission = ::startRecordingWithPermission,
+                                    modifier = mod,
+                                    onDelayableShutter = triggerWithDelay,
+                                    showDelayIcon = delaySeconds > 0,
+                                    delayProgress = { delayProgress.floatValue },
+                                    delayRunning = delayRemaining > 0,
+                                    allowQuickRecord = false,
+                                )
+                            },
+                        )
+                    } else {
                     BottomBar(
                         rot, ui, vm, ::startRecordingWithPermission, onOpenGallery,
                         { showProjectGroups = true },
@@ -1269,6 +1439,7 @@ fun CameraScreen(
                             )
                         },
                     )
+                    }
                 },
             )
 
@@ -1414,13 +1585,135 @@ fun CameraScreen(
                 onDispose { appContainer.volumeKeyHandler = null }
             }
 
-            // 工程组快捷切换选择器（与编辑器共用）
+            // 工程组快捷切换选择器（本地工程组 + 后台团队同面板选择）
+            val backendTeams by vm.backendTeams.collectAsState()
             com.engcamera.projectgroup.ProjectGroupSelector(
                 visible = showProjectGroups,
                 dynamic = ui.confirmation?.dynamic ?: dynamic,
                 handler = vm,
+                teams = backendTeams,
+                currentTeamId = com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId(),
+                onSelectTeam = { vm.selectBackendTeam(it) },
+                onRefreshTeams = { vm.refreshBackendTeams() },
+                onSelectProject = { vm.selectBackendProject(it) },
+                // 选择团队后由后台团队模板统一管理，不允许切换模板库模板；个人模式可自由切换
+                onPickTemplate = { preset ->
+                    val lock = com.engcamera.legacy.LegacyWatermarkBridge.teamTemplateLockMessage()
+                    if (lock != null) {
+                        android.widget.Toast.makeText(context, lock, android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        com.engcamera.legacy.LegacyWatermarkBridge.applyPreset(preset)
+                    }
+                },
+                onOpenBuilder = { showTemplateBuilder = true },
+                onPickNamed = { named ->
+                    val lock = com.engcamera.legacy.LegacyWatermarkBridge.teamTemplateLockMessage()
+                    if (lock != null) {
+                        android.widget.Toast.makeText(context, lock, android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        val draft = com.engcamera.legacy.LegacyWatermarkBridge.NamedDraft.fromFields(
+                            named.fields, named.bgColor, named.titleBgColor,
+                        )
+                        com.engcamera.legacy.LegacyWatermarkBridge.applyNamedDraft(draft)
+                        com.sy.camera.utils.PrefsUtil.putString("tmpl_title_text", draft.title.trim())
+                        com.sy.camera.utils.PrefsUtil.putString("tmpl_custom_fields", org.json.JSONArray().apply {
+                            draft.customFields.filter { it.firstOrNull().orEmpty().isNotBlank() }.forEach { f ->
+                                put(org.json.JSONObject().apply {
+                                    put("label", f.getOrElse(0) { "" })
+                                    put("value", f.getOrElse(1) { "" })
+                                })
+                            }
+                        }.toString())
+                    }
+                },
+                onOpenSafety = { safetyStage = "FORM" },
                 onDismiss = { showProjectGroups = false },
             )
+
+            // 安全交底「在线拍照」表头表单（对齐老项目 SafetyFormActivity）
+            if (safetyStage == "FORM") {
+                val repo = (context.applicationContext as com.engcamera.EngCameraApp).container.backend
+                androidx.compose.ui.window.Dialog(
+                    onDismissRequest = { safetyStage = "NONE"; vm.exitSafetyCapture() },
+                    properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+                ) {
+                    Box(Modifier.fillMaxWidth(0.94f), contentAlignment = Alignment.Center) {
+                        com.engcamera.workspace.SafetyOnlineForm(
+                            initial = safetyHeaderDraft,
+                            onDraftChange = { safetyHeaderDraft = it },
+                            loadOptions = { key, cat, proj, kw ->
+                                repo.safetyOptions(key, cat, proj, kw)
+                                    .getOrDefault(emptyList()).map { it.value.trim() }.filter { it.isNotEmpty() }
+                            },
+                            loadRoster = { kw ->
+                                repo.safetyWorkers().getOrDefault(emptyList())
+                                    .filter { kw.isBlank() || it.contains(kw, ignoreCase = true) }
+                            },
+                            onStartCapture = { header ->
+                                safetyHeaderDraft = header
+                                vm.startSafetyCapture(header)
+                                safetyStage = "CAPTURE"
+                            },
+                            onDismiss = { safetyStage = "NONE"; vm.exitSafetyCapture() },
+                        )
+                    }
+                }
+            }
+
+            // 交底已拍照片全屏查看：左右滑动 / 双击放大 / 改子类型 / 删除
+            if (safetyStage == "CAPTURE" && safetyViewerIndex in 0 until safety.batch.size) {
+                com.engcamera.workspace.SafetyBatchViewerDialog(
+                    batch = safety.batch,
+                    initialIndex = safetyViewerIndex,
+                    onPickPhotoSubType = { id, t -> vm.updateSafetyPhotoSubType(id, t) },
+                    onRemovePhoto = vm::removeSafetyPhoto,
+                    onDismiss = { safetyViewerIndex = -1 },
+                )
+            }
+
+            // 后台必填项未完成：阻止拍照并引导去填写（对齐老项目 showRequiredPrompt）
+            val missingRequired = ui.missingRequiredField
+            if (missingRequired != null && !showLegacyFieldEdit && safetyStage == "NONE") {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { vm.clearMissingRequiredField() },
+                    title = { Text("必填项未完成") },
+                    text = { Text("「$missingRequired」为必填项，请填写后再拍照。") },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                vm.clearMissingRequiredField()
+                                showLegacyFieldEdit = true
+                            },
+                        ) { Text("去填写") }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(onClick = { vm.clearMissingRequiredField() }) {
+                            Text("取消")
+                        }
+                    },
+                )
+            }
+            if (showLegacyFieldEdit) {
+                val onOpenLegacyEditor = {
+                    showLegacyFieldEdit = false
+                    pendingLegacyEditor = true
+                }
+                // 团队模式 = 后台现场项目字段（含「获取」与必填项）；
+                // 个人模式 = 纯本地水印字段（地点/备注/模板文字槽位/自定义字段），不显示团队项目数据。
+                if (com.engcamera.backend.ApiClient.isLoggedIn() &&
+                    com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId() > 0
+                ) {
+                    com.engcamera.legacy.LegacyFieldEditDialog(
+                        onDismiss = { showLegacyFieldEdit = false },
+                        onOpenEditor = onOpenLegacyEditor,
+                    )
+                } else {
+                    com.engcamera.legacy.LegacyPersonalFieldEditDialog(
+                        onDismiss = { showLegacyFieldEdit = false },
+                        onOpenEditor = onOpenLegacyEditor,
+                    )
+                }
+            }
 
             // ---------- 拼图（v0.6.19，用户需求 2026-11-09） ----------
             // 设置弹窗与底层预览共用照片缓存。生成时释放对缩略图的引用，给成片画布让出内存。
@@ -1558,6 +1851,15 @@ fun CameraScreen(
                     showSettings = false
                     openFullScreenDialog()
                 },
+                onOpenWorkspace = {
+                    closeDrawer()
+                    onOpenWorkspace()
+                },
+                // 原项目模板管理（新建/编辑模板），未登录也可新建并保存本地缓存
+                onOpenTemplateBuilder = {
+                    closeDrawer()
+                    showTemplateBuilder = true
+                },
                 // 抽屉位移进度由主页左滑手势实时驱动（0=展开、1=收起）
                 dragFraction = { drawerFraction.value },
                 // 展开状态下向右拖 = 跟手关闭（v0.6.59，用户需求 2026-12-06）
@@ -1598,6 +1900,12 @@ fun CameraScreen(
                     },
                 )
             }
+
+        }
+
+        // 原项目模板管理（新建/编辑模板）：未登录可新建并保存到本地缓存
+        if (showTemplateBuilder) {
+            com.engcamera.legacy.LegacyTemplateBuilderDialog(onDismiss = { showTemplateBuilder = false })
         }
 
         // 录像屏保（v0.6.39，用户需求 2026-11-22）：整屏黑 + 一行「红录像机 录像中：hh:mm:ss」，
@@ -1688,6 +1996,8 @@ internal fun SettingsDrawer(
     onDismiss: () -> Unit,
     onOpenDelayDialog: () -> Unit = {},
     onOpenFullScreenWatermark: () -> Unit = {},
+    onOpenWorkspace: () -> Unit = {},
+    onOpenTemplateBuilder: () -> Unit = {},
     /**
      * 抽屉收起进度（v0.6.55）：0 = 完全展开，1 = 完全收起（滑出屏幕右侧）。
      * 主页下半区左滑时由手指位移实时驱动，松手后由调用方动画收敛——抽屉因此"跟手"。
@@ -1733,6 +2043,9 @@ internal fun SettingsDrawer(
     val qualityUi by vm.qualityUi.collectAsState()
     // 画质单选对话框：0=照片 1=视频（null=关闭）
     var qualityDialog by remember { mutableStateOf<Int?>(null) }
+    // 原项目「水印外观」设置（字体大小 / 背景透明度 / 背景尺寸）
+    var showLegacyStyleDialog by remember { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = showLegacyStyleDialog) { showLegacyStyleDialog = false }
     val saveTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             runCatching {
@@ -2045,7 +2358,15 @@ internal fun SettingsDrawer(
                         },
                         modifier = Modifier.weight(1f),
                     )
-                    repeat(3) { Spacer(Modifier.weight(1f)) }
+                    // 后台工作台入口：登录、团队、安全交底、素材、模板与同步
+                    SettingsFeatureCard(
+                        icon = Icons.Default.FolderShared,
+                        label = I18n.t("工作台"),
+                        active = false,
+                        onClick = onOpenWorkspace,
+                        modifier = Modifier.weight(2f),
+                    )
+                    Spacer(Modifier.weight(1f))
                 }
                 Spacer(Modifier.height(16.dp))
 
@@ -2133,6 +2454,19 @@ internal fun SettingsDrawer(
                     toggle(SettingsGroup.WATERMARK)
                 }
                 SettingsGroupBody(expandedGroup == SettingsGroup.WATERMARK) {
+                    // 未登录也可新建模板并保存本地缓存，登录后自动同步后台
+                    SettingsValueRow(
+                        title = "模板管理（原版）",
+                        value = if (com.engcamera.backend.ApiClient.isLoggedIn())
+                            "新建模板 / 我的模板 / 公共模板"
+                        else "新建模板 / 我的模板（本地缓存）",
+                        onClick = onOpenTemplateBuilder,
+                    )
+                    SettingsValueRow(
+                        title = "水印外观（原版）",
+                        value = "字体大小 / 背景透明度 / 背景尺寸 / 时间显示方式",
+                        onClick = { showLegacyStyleDialog = true },
+                    )
                     SettingsSwitchRow(
                         title = I18n.t("水印跟随重力"),
                         desc = I18n.t("横拍、倒置时水印文字随重力保持正向；关闭则使用固定角度"),
@@ -2220,13 +2554,6 @@ internal fun SettingsDrawer(
                     )
                 }
 
-                SettingsGroupHeader(I18n.t("插件管理"), expandedGroup == SettingsGroup.PLUGINS) {
-                    toggle(SettingsGroup.PLUGINS)
-                }
-                SettingsGroupBody(expandedGroup == SettingsGroup.PLUGINS) {
-                    com.engcamera.plugin.QrPluginSettings(vm.qrPlugin)
-                }
-
                 // ---------- 存储设置（用户需求 2026-11-09，置底） ----------
                 SettingsGroupHeader(I18n.t("存储设置"), expandedGroup == SettingsGroup.STORAGE) {
                     toggle(SettingsGroup.STORAGE)
@@ -2255,19 +2582,15 @@ internal fun SettingsDrawer(
                 }
 
                 // 署名固定置底（不随设置内容滚动；发布日期随版本更新）；
-                // 有新版本时此处改为更新提示（带红点，点击打开 Release 页，用户需求 2026-10-22）
-                HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                // 有新版本时此处改为更新提示（带红点，点击直接下载安装后台 APK）
                 val update = updateInfo
                 if (update != null) {
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     Row(
                         Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
-                                }
-                            }
+                            .clickable { vm.downloadUpdate(update) }
                             .padding(vertical = 10.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
@@ -2286,36 +2609,12 @@ internal fun SettingsDrawer(
                             textAlign = TextAlign.Center,
                         )
                     }
-                } else {
-                    // versionCode 运行时读取（发布日期随版本手更）
-                    val versionCode = runCatching {
-                        context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
-                    }.getOrDefault(0L)
-                    Text(
-                        "Rnzhy 2026.12.03 $versionCode engCamera MIT",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                // 署名点击直达本项目的 Release 页（用户需求 2026-11-18：
-                                // 原来是官网首页，用户要的是直接看版本/下载）
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(
-                                            Intent.ACTION_VIEW,
-                                            Uri.parse("https://github.com/zy8270/engCamera/releases"),
-                                        ),
-                                    )
-                                }
-                            }
-                            .padding(vertical = 10.dp),
-                    )
                 }
             }
         }
+    }
+    if (showLegacyStyleDialog) {
+        com.engcamera.legacy.LegacyWatermarkStyleDialog { showLegacyStyleDialog = false }
     }
 }
 
@@ -2323,7 +2622,7 @@ internal fun SettingsDrawer(
  *  v0.6.47 追加 VOLUME_DELAY；v0.6.48 该组拆解（音量键放回平铺、延时入口移到顶部卡片），
  *  新增 UI_LANGUAGE（外观/语言/快门相关，排第一）。
  *  v0.6.54 追加 MIRROR（前/后摄镜像从存储设置提出，单独成组排在存储设置前）。 */
-private enum class SettingsGroup { UI_LANGUAGE, WATERMARK, ZOOM, QUALITY, MIRROR, PLUGINS, STORAGE }
+private enum class SettingsGroup { UI_LANGUAGE, WATERMARK, ZOOM, QUALITY, MIRROR, STORAGE }
 
 /** 分组标题：整行可点，右侧展开/收起状态图标（箭头随状态翻转） */
 @Composable
@@ -2816,6 +3115,8 @@ private fun PreviewArea(
     /** 图片/手柄上的按下 → 告诉页根的观察器「这一轮别收起选中」 */
     onImageTouch: () -> Unit = {},
     onWatermarkTouch: () -> Unit = {},
+    /** 点击老项目水印卡片 → 弹出字段编辑窗 */
+    onLegacyFieldEdit: () -> Unit = {},
 ) {
     var focusPoint by remember(ui.frameRatio) { mutableStateOf<Offset?>(null) }
     // 图片水印交互（v0.6.63，用户需求 2026-12-08）：默认不显示边框拉杆，点按/拖动图片
@@ -2911,46 +3212,44 @@ private fun PreviewArea(
                 }
             }
         }
-        // 比例变化后水印的拖动手势要使用新画布尺寸，保留同一个 PreviewView。
-        if (!effective.photoFooter || ui.videoMode || ui.recording) androidx.compose.runtime.key(ui.frameRatio) {
-            WatermarkOverlay(
-                state = effective,
-                dynamic = dynamic,
-                rotationDeg = effective.rotationDeg,
-                // 点水印块进编辑器时顺手收起图片选中框（否则回来还留着边框拉杆）
-                onTap = {
-                    onSelectImage(null)
-                    onOpenEditor()
-                },
-                // 拖动水印块也收起图片选中框（"点击或操作其他任意位置时消失"）。
-                // 拖动期间图片被冻结（不跟手，用户要求「主水印拖动时单独动」），
-                // 松手时把图片重挂到新块几何上（v0.6.70）
-                onDrag = { dx, dy ->
-                    onSelectImage(null)
-                    vm.onDragWatermark(dx, dy)
-                },
-                onDragEnd = { abs, finalBlock, w, h, basis -> vm.reattachImages(abs, finalBlock, w, h, basis) },
-                // Main 阶段子节点先消费按下。仅观察，不吞掉空白处的对焦和面板手势。
-                modifier = Modifier.fillMaxSize().pointerInput(Unit) {
-                    awaitEachGesture {
-                        if (awaitFirstDown(requireUnconsumed = false).isConsumed) onWatermarkTouch()
-                    }
-                },
-                backdropProvider = backdropProvider,
-                // 液态玻璃：库 LiquidGlassView 直接采样相机预览。冻结帧顶画面期间相机已
-                // unbind（GPU 采样源是黑的），传 null 退回 CPU 路径用 backdropProvider
-                // 那张冻结帧渲染玻璃卡（v0.6.61）
-                glassSource = if (frozenFrame != null) null else previewView,
-                // 锚点为重力参照系：预览按当前持机方向转到屏幕系（横拍时「下方」落在预览物理下方侧）
-                gravityRollDeg = rot.toFloat(),
-                // 全屏水印必须显示在实时取景器里（v0.6.57，用户需求 2026-12-05 明确纠正 v0.6.56
-                // 的"不铺 app 界面"）：用户在取景时就该看到成片会是什么样——包括这层底纹。
-                // 它只画在取景画面区域内（本浮层 = 取景框），不会溢到快门/按钮等 app UI 上。
-                showFullScreenWatermark = true,
-                // 图片水印（v0.6.63）：取景器里可点选/拖动/旋转缩放
-                imageInteraction = imageInteraction,
-            )
+        // 实时取景水印：主水印卡始终使用原项目 WatermarkView（团队模板 / 地址短格式 / 防伪码同源），
+        // 同时保留 engCamera 的右下角「工程水印 / 相机 真实可验 / 防伪码」角标（防伪码走原版算法）。
+        com.engcamera.legacy.LegacyWatermarkPreview(
+            dynamic = dynamic,
+            modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (com.engcamera.legacy.LegacyWatermarkBridge.isWatermarkHit(
+                            down.position.x, down.position.y,
+                        )
+                    ) onWatermarkTouch()
+                }
+            },
+            onFieldEdit = onLegacyFieldEdit,
+            onFocus = { x, y ->
+                val w = previewView.width.toFloat().coerceAtLeast(1f)
+                val target = if (mirrored) w - x else x
+                if (vm.focusAt(target, y)) focusPoint = Offset(x, y)
+            },
+            onPinchZoom = { factor -> vm.onPinchZoom(factor) },
+        )
+        // 只画右下角工程水印角标：清空 fields 让 engCamera 主水印块不渲染，避免与老水印卡重叠；
+        // 防伪码统一放在「工程水印 / 相机 真实可验」下方（antiFake=true），老水印卡内不再重复显示。
+        val cornerMarks = remember(
+            effective.fields, effective.marksEnabled, effective.antiFake, effective.brandBadge,
+        ) {
+            effective.copy(fields = emptyList(), photoFooter = false, antiFake = true)
         }
+        com.engcamera.watermark.WatermarkOverlay(
+            state = cornerMarks,
+            dynamic = dynamic,
+            rotationDeg = 0f,
+            onTap = {},
+            onDrag = { _, _ -> },
+            modifier = Modifier.fillMaxSize(),
+            interactive = false,
+            showPlaceholderGear = false,
+        )
         // 图片删除二次确认（v0.6.63，用户拍板：会丢数据必须确认）
         pendingDeleteImage?.let { victim ->
             AlertDialog(
@@ -3000,10 +3299,12 @@ private fun PreviewControls(
     collageColumns: Int,
     collageTemplate: com.engcamera.data.CollageTemplate,
     delayCountdown: Int,
+    showSceneChip: Boolean = false,
 ) {
+    val teamId by com.engcamera.legacy.LegacyWatermarkBridge.currentTeamIdFlow.collectAsState()
+    val acceptance by com.engcamera.legacy.LegacyWatermarkBridge.acceptanceMode.collectAsState()
+    val renderSceneChip = showSceneChip && teamId > 0
     Box(Modifier.fillMaxSize()) {
-        // 底部锚点跟随固定操作栏。气泡在取景控件层内绘制，不参与底栏测量。
-        BarcodeBubble(ui.bubble, onCopy = vm::copyBubble)
         // 长画幅的镜头和计时同样按日夜配色，给实时画面上的小字保留足够的局部对比度。
         val dark = !ui.widePreview || LocalAppDarkTheme.current
         val colors = MaterialTheme.colorScheme
@@ -3101,12 +3402,17 @@ private fun PreviewControls(
                     }
                 }
             }
-            // 合并胶囊本体
+            // 合并胶囊本体（二开：圆角略收 + 工程蓝细描边，与其他控件同风格）
             Row(
                 Modifier
                     .rotateWithLayout(rot.toFloat())
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(badgeBackground),
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(badgeBackground)
+                    .border(
+                        1.dp,
+                        com.engcamera.ui.theme.EngBlueLight.copy(alpha = 0.40f),
+                        RoundedCornerShape(14.dp),
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // 左段：电子变焦倍数（点按 1×/2× 快切）
@@ -3171,12 +3477,34 @@ private fun PreviewControls(
             )
         }
 
-        // 录像中角标（左上角，位置固定；±90° 按旋转后尺寸布局防越界）
-        if (ui.recording) {
+        // 团队拍摄类型胶囊（左上角，对齐老项目 tv_scene_chip；仅团队模式显示）
+        // 点击在「施工拍照 / 验收拍照」间切换，只改水印标题与上传 source，团队模板其余配置不动
+        if (renderSceneChip) {
             Row(
                 Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
+                    .rotateWithLayout(rot.toFloat())
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (acceptance) Color(0xCC16A34A) else Color(0xCC2563EB))
+                    .clickable { vm.toggleAcceptanceMode() }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (acceptance) "验收拍照 ⇄" else "施工拍照 ⇄",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        // 录像中角标（左上角，位置固定；±90° 按旋转后尺寸布局防越界；团队胶囊显示时下移避让）
+        if (ui.recording) {
+            Row(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 12.dp, top = if (renderSceneChip) 48.dp else 12.dp)
                     .rotateWithLayout(rot.toFloat())
                     .clip(RoundedCornerShape(8.dp))
                     .background(badgeBackground)
@@ -3742,6 +4070,12 @@ private fun BottomBar(
     // 长画幅沿用整条半透明衬底，移除单个按钮的色块，保留原有触摸范围。
     val buttonBackground = if (wide) Color.Transparent else colors.surfaceVariant
     val iconTint = if (wide) colors.onSurface else colors.onSurfaceVariant
+    // 二开视觉统一：底栏容器圆角 10→12dp、加工程蓝细描边，不改按钮位置与触摸区
+    val chromeRadius = RoundedCornerShape(12.dp)
+    val chromeOutline = com.engcamera.ui.theme.EngBlueLight.copy(
+        alpha = if (wide) 0.48f else 0.34f,
+    )
+    val chromeAccent = com.engcamera.ui.theme.EngBlueLight
     Column(
         Modifier
             .fillMaxWidth()
@@ -3765,8 +4099,9 @@ private fun BottomBar(
             Box(
                 Modifier
                     .align(Alignment.CenterStart)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(chromeRadius)
                     .background(buttonBackground)
+                    .border(1.dp, chromeOutline, chromeRadius)
                     .clickable { onOpenProjectGroups() }
                     .padding(8.dp),
             ) {
@@ -3812,8 +4147,9 @@ private fun BottomBar(
                     Row(
                         Modifier
                             .height(CapsuleHeight)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(buttonBackground),
+                            .clip(chromeRadius)
+                            .background(buttonBackground)
+                            .border(1.dp, chromeOutline, chromeRadius),
                     ) {
                         IconButton(onClick = onOpenCollageSettings, modifier = Modifier.size(CapsuleHeight)) {
                             Icon(
@@ -3844,8 +4180,9 @@ private fun BottomBar(
                     Row(
                         Modifier
                             .height(CapsuleHeight)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(buttonBackground),
+                            .clip(chromeRadius)
+                            .background(buttonBackground)
+                            .border(1.dp, chromeOutline, chromeRadius),
                     ) {
                         listOf(0, 1, 2, 3).forEach { tool ->
                             IconButton(onClick = { vm.setAnnotationTool(tool) }, modifier = Modifier.size(CapsuleHeight)) {
@@ -3885,8 +4222,9 @@ private fun BottomBar(
                 Row(
                     Modifier
                         .height(CapsuleHeight)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(buttonBackground),
+                        .clip(chromeRadius)
+                        .background(buttonBackground)
+                        .border(1.dp, chromeOutline, chromeRadius),
                 ) {
                     IconButton(
                         onClick = { vm.toggleAnnotate() },
@@ -3908,7 +4246,7 @@ private fun BottomBar(
                         onClick = { vm.setVideoMode(false) },
                         enabled = !ui.recording && !ui.capturing,
                         modifier = Modifier.size(CapsuleHeight)
-                            .modeMarker(wide && !ui.videoMode, colors.primary),
+                            .modeMarker(!ui.annotating && !ui.videoMode, chromeAccent),
                     ) {
                         Icon(
                             Icons.Default.PhotoCamera,
@@ -3925,7 +4263,7 @@ private fun BottomBar(
                         onClick = { vm.setVideoMode(true) },
                         enabled = !ui.recording && !ui.capturing,
                         modifier = Modifier.size(CapsuleHeight)
-                            .modeMarker(wide && ui.videoMode, colors.primary),
+                            .modeMarker(!ui.annotating && ui.videoMode, chromeAccent),
                     ) {
                         Icon(
                             Icons.Default.Videocam,
@@ -3958,8 +4296,9 @@ private fun BottomBar(
                 Box(Modifier.align(Alignment.CenterEnd)) {
                     Box(
                         Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(chromeRadius)
                             .background(buttonBackground)
+                            .border(1.dp, chromeOutline, chromeRadius)
                             .clickable { onConfirmCollage() }
                             .padding(8.dp),
                     ) {
@@ -3994,8 +4333,9 @@ private fun BottomBar(
                         if (annotUi) {
                             Box(
                                 Modifier
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(chromeRadius)
                                     .background(buttonBackground)
+                                    .border(1.dp, chromeOutline, chromeRadius)
                                     .clickable { colorMenuOpen = !colorMenuOpen }
                                     .padding(8.dp),
                             ) {
@@ -4013,8 +4353,9 @@ private fun BottomBar(
                             // 只有一档画质时拼图入口也必须存在
                             Box(
                                 Modifier
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(chromeRadius)
                                     .background(buttonBackground)
+                                    .border(1.dp, chromeOutline, chromeRadius)
                                     .clickable { onEnterCollage() }
                                     .padding(8.dp),
                             ) {
@@ -4151,14 +4492,14 @@ private fun BottomBar(
                 val latest = ui.latestMedia
                 val galleryFrame = if (wide && latest == null) Modifier else Modifier
                     .background(colors.surfaceContainerHigh)
-                    .border(1.5.dp, colors.onSurface, RoundedCornerShape(10.dp))
+                    .border(1.25.dp, chromeAccent.copy(alpha = 0.72f), chromeRadius)
                 Box(
                     Modifier
                         .align(Alignment.CenterStart)
                         .padding(start = 24.dp)
                         .size(52.dp)
                         .rotate(rot.toFloat())
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(chromeRadius)
                         .then(galleryFrame)
                         .clickable { onOpenGallery() },
                     contentAlignment = Alignment.Center,
@@ -4198,8 +4539,9 @@ private fun BottomBar(
                 Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = 24.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(chromeRadius)
                     .background(buttonBackground)
+                    .border(1.dp, chromeOutline, chromeRadius)
                     .clickable {
                         when {
                             ui.confirming -> vm.confirmDiscard()
@@ -4245,6 +4587,8 @@ private fun Shutter(
     delayProgress: () -> Float = { 0f },
     // 倒计时进行中（>0）：快门中间空隙显示进度环
     delayRunning: Boolean = false,
+    // 安全交底连续拍照时禁用长按快捷录像，避免误触切到录像模式
+    allowQuickRecord: Boolean = true,
 ) {
     val quickRecording = remember { mutableStateOf(false) }
     // 保存处理中：快门缩小表示"正在处理"，完成恢复（自定义目录保存有扫描等待，需要可见反馈）
@@ -4278,7 +4622,7 @@ private fun Shutter(
     // 而 pointerInput 的 key 不含倒计时状态，闭包会停在按下时的旧值
     val latestOnClick = rememberUpdatedState(onClick)
     val latestQuickRecord = rememberUpdatedState {
-        if (mode == 0 && !ui.collageMode && !ui.capturing) {
+        if (mode == 0 && !ui.collageMode && !ui.capturing && allowQuickRecord) {
             quickRecording.value = true
             startRecordingWithPermission(true)
         }
@@ -4288,7 +4632,8 @@ private fun Shutter(
     val ringTint = when (mode) {
         1, 2 -> ChromeDanger
         3 -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.onSurface
+        // 二开美化：拍照态快门外层亮红，与原版白色外圈区分，更醒目
+        else -> ChromeDanger
     }
     Box(
         modifier
@@ -4367,7 +4712,11 @@ private fun Shutter(
             label = "shutterCore",
         ) { m ->
             when (m) {
-                0 -> ShutterDisc(hollow, MaterialTheme.colorScheme.onSurface)
+                0 -> ShutterDisc(
+                    hollow,
+                    MaterialTheme.colorScheme.onSurface,
+                    com.engcamera.ui.theme.EngBlueLight.copy(alpha = 0.72f),
+                )
                 1 -> ShutterDisc(hollow, ChromeDanger)
                 // 录像中：缩小成圆角小方块（停止键）
                 2 -> Box(

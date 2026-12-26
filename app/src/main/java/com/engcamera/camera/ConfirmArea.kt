@@ -121,9 +121,6 @@ internal fun ConfirmArea(
         val displayed = remember(confirmation, groups) { confirmation.resolve(groups).state }
         // 水印块包围盒用于标注时长按命中。切组时清掉上一组的触摸区域。
         var wmBounds by remember(groups.current, displayed.templateId, displayed.photoFooter) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
-        // 采样 provider 必须实例稳定：拖动水印时 ui 逐帧更新，内联 lambda 每次重组
-        // 都是新实例会让玻璃渲染管线逐帧重启（v232 同 WatermarkOverlay 管线重构）
-        val photoProvider = remember(photo) { { photo } }
         AnnotationFrame(
             hasPhoto = photo != null && !photo.isRecycled,
             photoAr = photoAr,
@@ -145,27 +142,8 @@ internal fun ConfirmArea(
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier.fillMaxSize(),
                 )
-                // 当前工程的水印浮层：置于笔画之下（标注盖水印，与保存层级一致）。
-                // 与烧录 drawOnCanvas(gravityAnchor=true) 完全同构（v210）：确认页照片
-                // 正立显示（图片系=重力系），锚点直接落位（gravityRollDeg=0）；水印块
-                // 旋转按快门时刻 frameRotation 补偿（横拍/倒置文字在成片里摆正，
-                // 水印回到照片正下方）；缩放基准取短边（横拍成片宽=长边，与烧录
-                // minOf(w,h) 一致，否则预览比成片大）。长按水印块可拖动改位（v232，
-                // 保存用它烧录；拖动期间玻璃卡经轮询按新位置重渲采样）
-                if (!displayed.photoFooter) com.engcamera.watermark.WatermarkOverlay(
-                    state = displayed,
-                    dynamic = confirmation.dynamic,
-                    rotationDeg = displayed.rotationDeg + confirmation.frameRotation,
-                    onTap = { },
-                    onDrag = { _, _ -> },
-                    modifier = Modifier.fillMaxSize(),
-                    backdropProvider = photoProvider,
-                    gravityRollDeg = 0f,
-                    scaleByShortSide = true,
-                    // 手势全让给标注/文字工具（水印块自带手势层会吞掉其覆盖区域的点按）
-                    interactive = false,
-                    onBlockBounds = { wmBounds = it },
-                )
+                // confirmBitmap 已由老项目 WatermarkView.applyTo() 烧录了老水印与防伪码，
+                // 这里不再叠加 engCamera 原生 WatermarkOverlay，避免双水印/样式不一致。
             }
         }
     }

@@ -143,6 +143,8 @@ fun WatermarkOverlay(
      * 烧录侧不受此参数影响：drawOnCanvas 恒定先铺网格（照片底层）。
      */
     showFullScreenWatermark: Boolean = true,
+    /** 字段全关时是否画「齿轮占位」入口；相机页只画右下角角标时传 false，避免多出齿轮按钮 */
+    showPlaceholderGear: Boolean = true,
 ) {
     BoxWithConstraints(modifier = modifier) {
         val density = LocalDensity.current
@@ -374,7 +376,7 @@ fun WatermarkOverlay(
                     )
                 }
             }
-            if (!anyEnabled || (hasTextFields && !blockReady)) {                // 全部字段关闭：齿轮占位图标替代水印块（仅预览不烧录），
+            if (showPlaceholderGear && (!anyEnabled || (hasTextFields && !blockReady))) {                // 全部字段关闭：齿轮占位图标替代水印块（仅预览不烧录），
                 // 位置=水印锚点（重新启用字段后水印出现在这里），点击进编辑器、可拖动
                 androidx.compose.runtime.SideEffect {
                     // 零矩形=无可长按拖动的水印块（长按命中判定恒 false）

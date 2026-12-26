@@ -175,7 +175,7 @@ data class WatermarkStyle(
     val shadowAlpha: Float = 1f,             // 阴影透明度 0~1（默认 100%，用户拍板 2026-10-16）
     val shadowOffsetY: Float = 1f,           // 阴影垂直偏移倍数（1=旧效果）
     // ---- v159 位置字段经纬度开关 ----
-    val showLatLng: Boolean = false,         // 显示独立的经纬度行
+    val showLatLng: Boolean = true,          // 默认显示独立的经纬度行（用户可手动关闭水印显示）
     // ---- v249 今日·打卡/打卡1 椭圆放射阴影（模板选项拉杆；默认值用户拍板 2026-10-31 v251） ----
     val softShadowW: Float = 0.5f,           // 阴影长轴半径 = 内容长边 × 此倍率
     val softShadowH: Float = 0.5f,           // 阴影短轴半径 = 内容短边 × 此倍率

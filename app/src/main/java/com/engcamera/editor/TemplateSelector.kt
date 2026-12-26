@@ -7,6 +7,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -71,6 +74,12 @@ import com.engcamera.watermark.WebTemplateRenderer
 import kotlin.math.roundToInt
 import com.engcamera.i18n.I18n
 
+/** 统一模板网格条目：老项目真实水印卡 或 用户自行导入的模板 */
+private sealed class SelectorTile {
+    data class Legacy(val preset: com.sy.camera.model.PresetTemplate) : SelectorTile()
+    data class Imported(val template: WatermarkTemplate) : SelectorTile()
+}
+
 /** 模板缩略图/编辑预览共用的示例动态值（虚构，无隐私） */
 val SAMPLE_DYNAMIC = DynamicValues(
     time = "2026-10-12 16:30:00",
@@ -94,6 +103,22 @@ fun TemplateSelector(
 
     var showImport by remember { mutableStateOf(false) }
     var importText by remember { mutableStateOf("") }
+    // 统一水印模板列表：老项目真实水印卡 + 用户自行导入的模板。
+    // 不再区分「本项目模板 / 原版模板库」，engCamera 自带设计模板全部不展示。
+    val legacyPresets = remember { com.engcamera.legacy.LegacyWatermarkBridge.availablePresets() }
+    val importedTemplates = templates.filter { !it.builtIn }
+    val tiles: List<SelectorTile> = legacyPresets.map(SelectorTile::Legacy) +
+        importedTemplates.map(SelectorTile::Imported)
+
+    fun tryApply(block: () -> Unit) {
+        val lock = com.engcamera.legacy.LegacyWatermarkBridge.teamTemplateLockMessage()
+        if (lock != null) {
+            android.widget.Toast.makeText(context, lock, android.widget.Toast.LENGTH_SHORT).show()
+        } else {
+            block()
+            onDismiss()
+        }
+    }
 
     fun importSucceeded(name: String?) {
         android.widget.Toast.makeText(
@@ -162,7 +187,7 @@ fun TemplateSelector(
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
-                                I18n.t("点按切换 · 长按拖动排序"),
+                                I18n.t("点按切换水印模板"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -188,27 +213,44 @@ fun TemplateSelector(
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-
-                    ReorderableGrid(
-                        entries = templates,
-                        key = { it.id },
-                        columns = 3,
-                        spacing = 8.dp,
-                        onMove = vm::reorderTemplates,
-                        modifier = Modifier.weight(1f),
-                        reorderEnabled = visible,
-                    ) { tpl, movement, lifted ->
-                        TemplateCard(
-                            template = tpl,
-                            selected = tpl.id == state.templateId,
-                            modifier = movement,
-                            lifted = lifted,
-                            onApply = {
-                                vm.applyTemplate(tpl.id)
-                                onDismiss()
-                            },
-                            onDelete = { deleteTarget = tpl },
-                        )
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        tiles.chunked(3).forEach { row ->
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                row.forEach { tile ->
+                                    Box(Modifier.weight(1f)) {
+                                        when (tile) {
+                                            is SelectorTile.Legacy -> LegacyPresetCard(
+                                                preset = tile.preset,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                onApply = {
+                                                    tryApply {
+                                                        com.engcamera.legacy.LegacyWatermarkBridge.applyPreset(tile.preset)
+                                                    }
+                                                },
+                                            )
+                                            is SelectorTile.Imported -> TemplateCard(
+                                                template = tile.template,
+                                                selected = tile.template.id == state.templateId,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                lifted = false,
+                                                onApply = {
+                                                    tryApply { vm.applyTemplate(tile.template.id) }
+                                                },
+                                                onDelete = { deleteTarget = tile.template },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -445,5 +487,76 @@ private fun TemplateThumb(template: WatermarkTemplate, modifier: Modifier) {
                 modifier = Modifier.fillMaxSize(),
             )
         }
+    }
+}
+
+/** 老项目真实水印卡缩略图（WatermarkView.renderPresetCard，与相机同源） */
+@Composable
+private fun LegacyPresetCard(
+    preset: com.sy.camera.model.PresetTemplate,
+    modifier: Modifier,
+    onApply: () -> Unit,
+) {
+    val widthPx = with(LocalDensity.current) { 132.dp.toPx() }.roundToInt()
+    val bmp = remember(preset, widthPx) {
+        com.engcamera.legacy.LegacyWatermarkBridge.presetPreview(preset, widthPx)
+    }
+    val currentPreset = com.engcamera.legacy.LegacyWatermarkBridge.currentPresetId()
+    val selected = currentPreset == preset.id
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onApply),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1.25f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                    shape = RoundedCornerShape(12.dp),
+                ),
+        ) {
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = preset.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize().padding(5.dp),
+                )
+            } else {
+                Text(preset.name, modifier = Modifier.align(Alignment.Center))
+            }
+            if (selected) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(20.dp)
+                        .background(MaterialTheme.colorScheme.primary, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Default.Check,
+                        contentDescription = I18n.t("当前模板"),
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            preset.name,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
     }
 }

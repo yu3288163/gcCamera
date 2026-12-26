@@ -141,6 +141,7 @@ object MediaSaver {
     ): Uri {
         if (treeUri != null) {
             return saveToTree(context, treeUri, "image/jpeg", takenAtMs, name, onCreated, waitForScan, write)
+                .also { GpsExif.stamp(context, it) }
         }
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -160,6 +161,8 @@ object MediaSaver {
             val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             check(resolver.update(uri, done, null, null) > 0) { I18n.t("无法写入照片") }
         }
+        // 照片始终写入 EXIF GPS，与水印「显示经纬度」开关无关
+        GpsExif.stamp(context, uri)
         return uri
     }
 

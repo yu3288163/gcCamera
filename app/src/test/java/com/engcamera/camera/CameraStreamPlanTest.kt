@@ -8,27 +8,18 @@ import org.junit.Test
 
 class CameraStreamPlanTest {
     @Test
-    fun standardPhotoNeverSharesACropWithVideoOrAnalysis() {
-        for (scan in listOf(false, true)) {
-            val plans = cameraStreamPlans(FrameRatio.STANDARD, videoMode = false, scan = scan)
-            assertTrue(plans.first().native4x3)
-            assertEquals(scan, plans.first().analysis)
-            assertTrue(plans.all { !it.video && !it.sharedViewport })
-            assertTrue(plans.any { it.native4x3 && !it.analysis })
-            assertTrue(plans.none { it.analysis && !scan })
-            assertFalse(plans.last().native4x3)
-            assertFalse(plans.last().analysis)
-        }
+    fun standardPhotoNeverSharesACropWithVideo() {
+        val plans = cameraStreamPlans(FrameRatio.STANDARD, videoMode = false)
+        assertTrue(plans.first().native4x3)
+        assertTrue(plans.all { !it.video && !it.sharedViewport })
+        assertTrue(plans.any { it.native4x3 })
+        assertFalse(plans.last().native4x3)
     }
 
     @Test
-    fun unsupportedThreeStreamCombinationKeepsNativePhotosFirst() {
-        val plans = cameraStreamPlans(FrameRatio.STANDARD, videoMode = false, scan = true)
-        val withoutScanner = plans.first { !it.analysis }
-        assertTrue(withoutScanner.native4x3)
-        assertFalse(withoutScanner.sharedViewport)
+    fun unsupportedViewportCombinationKeepsNativePhotosFirst() {
+        val plans = cameraStreamPlans(FrameRatio.STANDARD, videoMode = false)
         val withoutNativeSizes = plans.first { !it.native4x3 }
-        assertTrue(withoutNativeSizes.analysis)
         assertFalse(withoutNativeSizes.sharedViewport)
     }
 
@@ -47,11 +38,10 @@ class CameraStreamPlanTest {
     }
 
     @Test
-    fun recordingNeverBindsAnalysisOrAPhotoAndKeepsACompatibleFallback() {
+    fun recordingKeepsACompatibleFallback() {
         for (ratio in FrameRatio.entries) {
-            val plans = cameraStreamPlans(ratio, videoMode = true, scan = true)
-            assertEquals(plans, cameraStreamPlans(ratio, videoMode = true, scan = false))
-            assertTrue(plans.all { it.video && !it.analysis && it.sharedViewport })
+            val plans = cameraStreamPlans(ratio, videoMode = true)
+            assertTrue(plans.all { it.video && it.sharedViewport })
             assertEquals(ratio == FrameRatio.STANDARD, plans.first().native4x3)
             assertFalse(plans.last().native4x3)
         }
@@ -60,8 +50,8 @@ class CameraStreamPlanTest {
     @Test
     fun squareAndWideStillAlignPreviewAndPhotoWithoutARecordingStream() {
         for (ratio in listOf(FrameRatio.WIDE, FrameRatio.SQUARE)) {
-            val plans = cameraStreamPlans(ratio, videoMode = false, scan = true)
-            assertTrue(plans.first().sharedViewport && plans.first().analysis)
+            val plans = cameraStreamPlans(ratio, videoMode = false)
+            assertTrue(plans.first().sharedViewport)
             assertTrue(plans.all { !it.video && !it.native4x3 })
             assertFalse(plans.last().sharedViewport)
         }

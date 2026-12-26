@@ -7,6 +7,11 @@ plugins {
 }
 
 android {
+    // 源码 package 保持 com.engcamera；applicationId 用旧包名 com.sy.camera 才能覆盖安装。
+    // 两者不可同时设为 com.sy.camera，否则 Manifest 相对类名会解析到不存在的 com.sy.camera.EngCameraApp。
+    // 测试共存版：./gradlew assembleRelease -Pcoexist=true（独立包名、独立应用名、独立数据目录，
+    // 与手机上已安装的原版 com.sy.camera 同时存在，不会覆盖原版）。
+    val coexist = findProperty("coexist")?.toString() == "true"
     namespace = "com.engcamera"
     compileSdk {
         version = release(36) {
@@ -15,41 +20,64 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.engcamera"
+        applicationId = if (coexist) "com.sy.camera.test" else "com.sy.camera"
         minSdk = 24
         targetSdk = 36
-        versionCode = 377
-        versionName = "0.6.73"
+        versionCode = 107
+        versionName = if (coexist) "1.0.7-test" else "1.0.7"
+        manifestPlaceholders["appLabel"] =
+            if (coexist) "工程水印相机·测试版" else "@string/app_name"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    // 专属签名：配置放在 keystore.properties（不入库），keystore 文件本身也不入库。
-    // 无该文件时（如他人克隆）release 退回无签名。
+    // 签名：优先 app/keystore.properties，兼容旧项目的 root local.properties（均不入库）。
+    // 沿用旧签名 certificate 才能保证后台发布时直接覆盖安装旧版 com.sy.camera。
     val keystoreProps = Properties().apply {
         val f = file("keystore.properties")
         if (f.exists()) f.inputStream().use { this.load(it) }
     }
+    val localProps = Properties().apply {
+        val f = rootProject.file("local.properties")
+        if (f.exists()) f.inputStream().use { this.load(it) }
+    }
+    val releaseStoreFile: String? = when {
+        keystoreProps.getProperty("storeFile").orEmpty().isNotBlank() ->
+            "app/" + keystoreProps.getProperty("storeFile")
+        localProps.getProperty("KEYSTORE_PATH").orEmpty().isNotBlank() ->
+            localProps.getProperty("KEYSTORE_PATH")
+        else -> null
+    }
+    val releaseStorePassword = keystoreProps.getProperty("storePassword")
+        ?: localProps.getProperty("KEYSTORE_PASSWORD")
+    val releaseKeyAlias = keystoreProps.getProperty("keyAlias")
+        ?: localProps.getProperty("KEY_ALIAS")
+    val releaseKeyPassword = keystoreProps.getProperty("keyPassword")
+        ?: localProps.getProperty("KEY_PASSWORD")
+    val hasReleaseSigning = releaseStoreFile != null && !releaseStorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() && !releaseKeyPassword.isNullOrBlank()
 
     signingConfigs {
-        if (keystoreProps.isNotEmpty()) {
+        if (hasReleaseSigning) {
             create("release") {
-                storeFile = rootProject.file("app/" + keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
+                storeFile = rootProject.file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (keystoreProps.isNotEmpty()) {
+            if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
@@ -85,9 +113,7 @@ dependencies {
     implementation("androidx.camera:camera-video:$camerax")
     implementation("androidx.camera:camera-effects:$camerax")
 
-    // 扫码通过猫头枪的本地服务完成。保留原先由 ML Kit 间接确定的 AndroidX 版本。
-    implementation("androidx.fragment:fragment:1.3.6")
-    // 导航二维码离线编码，不依赖扫码服务。
+    // 导航二维码离线编码
     implementation("com.google.zxing:core:3.5.4")
     // 定位
     implementation("com.google.android.gms:play-services-location:21.4.0")

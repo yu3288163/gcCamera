@@ -313,12 +313,29 @@ fun EditorScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showProjectGroups by remember { mutableStateOf(false) }
     var showTemplates by remember { mutableStateOf(false) }
+    var showLegacyStyle by remember { mutableStateOf(false) }
+    var showTemplateBuilder by remember { mutableStateOf(false) }
+    val activeLegacyPreset by com.engcamera.legacy.LegacyWatermarkBridge.activePreset.collectAsState()
     var showResetConfirm by remember { mutableStateOf(false) }
     var showAntiFakeDialog by remember { mutableStateOf(false) }
+
+    // 编辑器模板/字段变化 → 立即同步到老项目 WatermarkView（相机取景与成片同源）。
+    // 初次进入编辑器不覆盖已选中的老预设或后台团队模板；previewTick 保证同步完成后预览重绘。
+    var previewTick by remember { mutableIntStateOf(0) }
+    var lastSyncedState by remember { mutableStateOf<com.engcamera.data.WatermarkState?>(null) }
+    LaunchedEffect(state) {
+        val prev = lastSyncedState
+        lastSyncedState = state
+        if (prev != null && (prev.templateId != state.templateId || prev.fields != state.fields)) {
+            com.engcamera.legacy.LegacyWatermarkBridge.syncEditorState(state)
+            previewTick++
+        }
+    }
 
     // 退出时把所有弹窗状态一次性清掉（见 exitEditor 注释）：
     // 单靠导航 pop 无法及时销毁 Dialog 的独立窗口，残留窗口会被下一帧的触摸命中
     LaunchedEffect(closeAllDialogs) {
+        showLegacyStyle = false
         if (closeAllDialogs) {
             editingField = null
             editingImageField = null
@@ -580,7 +597,52 @@ fun EditorScreen(
                 ) {
                     val previewWpx = with(LocalDensity.current) { maxWidth.toPx() }.roundToInt()
                     val previewHpx = with(LocalDensity.current) { maxHeight.toPx() }.roundToInt()
-                    if (eyeOpen) {
+                    val legacyStyleSnap = com.engcamera.legacy.LegacyWatermarkBridge.currentStyle()
+                    // 编辑器顶部一律渲染老项目 WatermarkView 的真实水印卡（与相机取景/成片同源），
+                    // 不再用 engCamera 自己的水印样式预览，避免「编辑器里选了模板/加了字段，
+                    // 返回相机却还是旧水印」的割裂。
+                    val legacyPreviewBmp = remember(
+                        activeLegacyPreset, legacyStyleSnap, state.templateId, state.fields,
+                        previewTick, previewWpx, previewHpx, dynamic.navigationFix,
+                    ) {
+                        com.engcamera.legacy.LegacyWatermarkBridge.stylePreview(previewWpx, previewHpx)
+                    }
+                    if (legacyPreviewBmp != null) {
+                        Box(Modifier.fillMaxSize()) {
+                            if (eyeOpen) {
+                                androidx.compose.ui.viewinterop.AndroidView(
+                                    factory = { cameraPreviewView },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                Image(
+                                    bitmap = legacyPreviewBmp.asImageBitmap(),
+                                    contentDescription = activeLegacyPreset?.name ?: "水印预览",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().padding(8.dp),
+                                )
+                            } else {
+                                Image(
+                                    bitmap = legacyPreviewBmp.asImageBitmap(),
+                                    contentDescription = activeLegacyPreset?.name ?: "水印预览",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().padding(8.dp),
+                                )
+                            }
+                            // 与相机取景一致的右下角「工程水印 / 相机 真实可验 / 防伪码」角标
+                            com.engcamera.watermark.WatermarkOverlay(
+                                state = state.copy(
+                                    fields = emptyList(), photoFooter = false, antiFake = true,
+                                ),
+                                dynamic = dynamic,
+                                rotationDeg = 0f,
+                                onTap = {},
+                                onDrag = { _, _ -> },
+                                modifier = Modifier.fillMaxSize(),
+                                interactive = false,
+                                showPlaceholderGear = false,
+                            )
+                        }
+                    } else if (eyeOpen) {
                         // 相机实时背景 + 水印浮层：液态玻璃实时折射（glassSource=PreviewView，
                         // API33+ 走库 GPU）。占满整个预览框不留边不留圆角（用户拍板 2026-10-16）；
                         // 水印恒居中展示（不吃九宫格锚点、禁止拖动——只做效果参考，用户拍板）
@@ -665,7 +727,7 @@ fun EditorScreen(
                         )
                     } // else（静态预览）结束
                     // 顶部是裁切的样式预览。使用常规竖拍比例测量底栏，过高时等比缩小，保证整条可见。
-                    com.engcamera.watermark.rememberPhotoFooter(state, dynamic, .75f)?.let { strip ->
+                    if (legacyPreviewBmp == null) com.engcamera.watermark.rememberPhotoFooter(state, dynamic, .75f)?.let { strip ->
                         Image(
                             bitmap = strip.asImageBitmap(),
                             contentDescription = I18n.t("照片下方的水印"),
@@ -753,6 +815,23 @@ fun EditorScreen(
                             onSwitch = vm::setTemplateSwitch,
                         )
                         Spacer(Modifier.height(4.dp))
+                    }
+                }
+                item {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (activeLegacyPreset != null) "原版模板：${activeLegacyPreset?.name} · 水印外观"
+                            else "原版水印外观",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { showLegacyStyle = true }) {
+                            Text("字体 / 透明度 / 尺寸", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
                 itemsIndexed(fieldRows, key = { _, f -> f.id }) { _, field ->
@@ -1147,10 +1226,36 @@ fun EditorScreen(
         )
     }
 
+    val templatePickerContext = androidx.compose.ui.platform.LocalContext.current
     com.engcamera.projectgroup.ProjectGroupSelector(
         visible = showProjectGroups,
         dynamic = dynamic,
         handler = vm,
+        onPickTemplate = { preset ->
+            val lock = com.engcamera.legacy.LegacyWatermarkBridge.teamTemplateLockMessage()
+            if (lock != null) {
+                android.widget.Toast.makeText(
+                    templatePickerContext, lock, android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            } else {
+                com.engcamera.legacy.LegacyWatermarkBridge.applyPreset(preset)
+            }
+        },
+        onOpenBuilder = { showTemplateBuilder = true },
+        onPickNamed = { named ->
+            val lock = com.engcamera.legacy.LegacyWatermarkBridge.teamTemplateLockMessage()
+            if (lock != null) {
+                android.widget.Toast.makeText(
+                    templatePickerContext, lock, android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            } else {
+                val draft = com.engcamera.legacy.LegacyWatermarkBridge.NamedDraft.fromFields(
+                    named.fields, named.bgColor, named.titleBgColor,
+                )
+                com.engcamera.legacy.LegacyWatermarkBridge.applyNamedDraft(draft)
+                com.sy.camera.utils.PrefsUtil.putString("tmpl_title_text", draft.title.trim())
+            }
+        },
         onDismiss = { showProjectGroups = false },
     )
     TemplateSelector(
@@ -1158,6 +1263,12 @@ fun EditorScreen(
         vm = vm,
         onDismiss = { showTemplates = false },
     )
+    if (showLegacyStyle) {
+        com.engcamera.legacy.LegacyWatermarkStyleDialog { showLegacyStyle = false }
+    }
+    if (showTemplateBuilder) {
+        com.engcamera.legacy.LegacyTemplateBuilderDialog(onDismiss = { showTemplateBuilder = false })
+    }
 }
 
 /**

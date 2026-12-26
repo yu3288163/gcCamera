@@ -1035,7 +1035,8 @@ class LocationSource(private val context: Context, private val projects: StateFl
                     AddressParts.DEFAULT_ORDER,
                     AddressParts.DEFAULT_HIDDEN,
                 )
-                _text.value = if (line.isNotBlank()) "$line ($coords)" else coords
+                val short = com.engcamera.data.AddressShortener.simplify(line)
+                _text.value = if (short.isNotBlank()) "$short ($coords)" else coords
             } else if (!hasAddress || wasRefreshing) {
                 _text.value = coords
             }
