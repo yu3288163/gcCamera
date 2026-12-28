@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 明亮天蓝 → 工程蓝渐变底 -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="315"
+                android:startColor="#FF5AD8FF"
+                android:centerColor="#FF2C9BFF"
+                android:endColor="#FF1A56E0"
+                android:type="linear" />
+        </shape>
+    </item>
+    <!-- 顶部柔光 -->
+    <item android:top="-30dp" android:left="-20dp" android:right="-20dp" android:bottom="30dp">
+        <shape android:shape="oval">
+            <gradient
+                android:startColor="#44FFFFFF"
+                android:endColor="#00FFFFFF"
+                android:type="radial"
+                android:gradientRadius="72dp" />
+        </shape>
+    </item>
+</layer-list>
