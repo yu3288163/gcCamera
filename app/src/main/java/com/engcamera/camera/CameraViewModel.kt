@@ -404,6 +404,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
     /** 后台团队列表：在「工程组」面板中直接选择，登录后自动拉取并缓存 */
     private val _backendTeams = MutableStateFlow<List<com.engcamera.backend.TeamInfo>>(emptyList())
     val backendTeams: StateFlow<List<com.engcamera.backend.TeamInfo>> = _backendTeams.asStateFlow()
+
     private var textIdGen = 0L
     private var pendingVideoFile: File? = null
     private var timerJob: Job? = null
@@ -496,6 +497,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
                 }
                 // 冷启动弱网时 team/detail 偶发失败会退化成个人水印，1.5s 后补拉一次
                 if (first.getOrNull()?.isFailure != false) {
+                    runCatching { com.engcamera.legacy.LegacyWatermarkBridge.loadTeamProjectContext(teamId) }
                     kotlinx.coroutines.delay(1500)
                     if (com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId() == teamId) {
                         runCatching {
@@ -505,6 +507,16 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
                 }
             }
             runCatching { container.uploadQueue.process(container.backend) }
+        }
+        // 网络恢复后静默刷新团队缓存（不显示离线提示）
+        viewModelScope.launch {
+            com.engcamera.backend.OfflineSyncCoordinator.refreshEvents.collect {
+                refreshBackendTeams()
+                val tid = com.engcamera.legacy.LegacyWatermarkBridge.currentTeamId()
+                if (tid > 0) {
+                    runCatching { com.engcamera.legacy.LegacyWatermarkBridge.applyTeamTemplate(tid) }
+                }
+            }
         }
         // 动态时间/位置每秒刷新（位置用于【位置】标签值为空时的拍照瞬间自动填充）
         viewModelScope.launch {
@@ -927,8 +939,12 @@ class CameraViewModel(app: Application) : AndroidViewModel(app),
                 _backendTeams.value = emptyList()
                 return@launch
             }
+            // 先回读账号隔离快照：断网冷启动仍可显示并切换团队，联网成功后再覆盖
+            val cached = com.engcamera.backend.OfflineCache.loadTeams(context)
+            if (cached.isNotEmpty()) _backendTeams.value = cached
             container.backend.myTeams().onSuccess { list ->
                 _backendTeams.value = list
+                com.engcamera.backend.OfflineCache.saveTeams(context, list)
                 runCatching {
                     val arr = org.json.JSONArray()
                     list.forEach { t ->
